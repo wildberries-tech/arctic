@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "arctic-macros",
+    "arctic-rt"
+]
+
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/wildberries-tech/arctic"
+
+[workspace.dependencies]
+arctic-rt = { path = "./arctic-rt", version = "0.1.0" }
+arctic-macros = { path = "./arctic-macros", version = "0.1.0" }

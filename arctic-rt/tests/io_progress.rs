@@ -1,0 +1,136 @@
+use std::{
+    cell::Cell,
+    io::Write,
+    os::unix::net::UnixStream,
+    process::{Command, Stdio},
+    rc::Rc,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use arctic_rt::{Builder, IoUringOptions, io::SharedFd, op::Op};
+use test_case::test_case;
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Plain,
+    Coop,
+    Defer,
+    SqPoll,
+}
+
+fn isolated(test: impl FnOnce()) {
+    let name = thread::current().name().unwrap().to_owned();
+    if std::env::var("ARCTIC_IO_PROGRESS_CHILD").as_deref() == Ok(name.as_str()) {
+        test();
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env("ARCTIC_IO_PROGRESS_CHILD", &name)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let timed_out = loop {
+        if child.try_wait().unwrap().is_some() {
+            break false;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            break true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !timed_out && output.status.success(),
+        "{name}: timed_out={timed_out}, status={}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test_case(Mode::Plain, true; "plain_busy")]
+#[test_case(Mode::Coop, true; "coop_busy")]
+#[test_case(Mode::Defer, true; "defer_busy")]
+#[test_case(Mode::SqPoll, true; "sqpoll_busy")]
+#[test_case(Mode::Plain, false; "plain_idle")]
+#[test_case(Mode::Coop, false; "coop_idle")]
+#[test_case(Mode::Defer, false; "defer_idle")]
+#[test_case(Mode::SqPoll, false; "sqpoll_idle")]
+fn io_progress(mode: Mode, busy: bool) {
+    isolated(|| {
+        let mut io_uring = IoUringOptions::default();
+        match mode {
+            Mode::Plain => {}
+            Mode::Coop => {
+                io_uring.coop_taskrun = true;
+                io_uring.taskrun_flag = true;
+            }
+            Mode::Defer => {
+                io_uring.defer_taskrun = true;
+                io_uring.single_issuer = true;
+                io_uring.taskrun_flag = true;
+            }
+            Mode::SqPoll => io_uring.sqpoll = Some(Duration::from_millis(100)),
+        }
+        let rt = Builder::new()
+            .wake_batch_size(if busy { 61 } else { 0 })
+            .io_uring(io_uring)
+            .build()
+            .unwrap();
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let (send, receive) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            for sequence in 0..4u8 {
+                receive.recv_timeout(Duration::from_secs(5)).unwrap();
+                peer.write_all(&[sequence]).unwrap();
+            }
+        });
+
+        rt.block_on(async {
+            let fd = SharedFd::from(std::os::fd::OwnedFd::from(socket));
+            let stop = Rc::new(Cell::new(false));
+            let request = Rc::new(Cell::new(false));
+            let turns = Rc::new(Cell::new(0usize));
+            let spinner = busy.then(|| {
+                let (stop, request, turns, send) =
+                    (stop.clone(), request.clone(), turns.clone(), send.clone());
+                arctic_rt::spawn(async move {
+                    while !stop.get() {
+                        arctic_rt::yield_now().await;
+                        turns.set(turns.get() + 1);
+                        // Give the loop time to submit recv before the peer writes.
+                        if turns.get() % 64 == 0 && request.replace(false) {
+                            send.send(()).unwrap();
+                        }
+                    }
+                })
+                .unwrap()
+            });
+            for sequence in 0..4u8 {
+                let recv = Op::recv(&fd, vec![0u8; 1], 0);
+                if busy {
+                    request.set(true);
+                } else {
+                    send.send(()).unwrap();
+                }
+                let (result, buffer) = recv.await.unwrap();
+                assert_eq!(result.unwrap(), 1);
+                assert_eq!(buffer, [sequence]);
+                assert!(!stop.get(), "I/O must finish before the spinner stops");
+            }
+            stop.set(true);
+            if let Some(spinner) = spinner {
+                spinner.await.unwrap();
+                assert!(turns.get() >= 4 * 64);
+            }
+        })
+        .unwrap();
+        writer.join().unwrap();
+    });
+}

@@ -1,0 +1,23 @@
+# Rust build output and lockfiles
+target/
+Cargo.lock
+
+# Local Cargo configuration
+/.cargo/config
+/.cargo/config.toml
+
+# Local benchmark results
+/bench-results/
+
+# Local editor, container and environment configuration
+.idea/
+.vscode/
+.zed/
+.direnv/
+.devcontainer/
+.envrc
+.DS_Store
+
+# Local development tool configuration
+/bacon.toml
+/Cross.toml
