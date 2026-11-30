@@ -22,7 +22,7 @@ struct FixedBufferPoolInner {
     /// Logical buffers per chunk of at most 1 GiB.
     bufs_per_chunk: usize,
     /// Mappings, each at most 1 GiB.
-    chunks: Vec<(NonNull<u8>, usize)>,
+    chunks: Vec<ChunkMapping>,
     /// Chunks exposed for io_uring registration.
     iovecs: Vec<libc::iovec>,
     refcnt: Vec<Cell<u32>>,
@@ -64,6 +64,19 @@ impl Debug for FixedBufferPoolInner {
     }
 }
 
+struct ChunkMapping {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl Drop for ChunkMapping {
+    fn drop(&mut self) {
+        if let Err(err) = unsafe { munmap(self.ptr.as_ptr().cast(), self.len) } {
+            error!("Failed to unmap fixed buffer chunk: {err:#}");
+        }
+    }
+}
+
 impl FixedBuffersPool {
     /// Allocate logical buffers in anonymous mappings.
     pub(crate) fn new(size: usize, count: usize) -> Result<Self, Error> {
@@ -85,11 +98,12 @@ impl FixedBuffersPool {
         let mut remaining = count;
         while remaining > 0 {
             let nbufs = remaining.min(bufs_per_chunk);
+            let len = nbufs * size;
 
             let ptr = unsafe {
                 mmap_anonymous(
                     ptr::null_mut(),
-                    nbufs * size,
+                    len,
                     ProtFlags::READ | ProtFlags::WRITE,
                     MapFlags::PRIVATE,
                 )
@@ -97,13 +111,14 @@ impl FixedBuffersPool {
             .map_err(Error::CanNotAllocate)?;
 
             let ptr = unsafe { NonNull::new_unchecked(ptr.cast()) };
+            let chunk = ChunkMapping { ptr, len };
 
             iovecs.push(libc::iovec {
-                iov_base: ptr.as_ptr() as *mut _,
-                iov_len: nbufs * size,
+                iov_base: ptr.as_ptr().cast(),
+                iov_len: len,
             });
 
-            chunks.push((ptr, nbufs * size));
+            chunks.push(chunk);
             remaining -= nbufs;
         }
 
@@ -128,7 +143,7 @@ impl FixedBuffersPool {
     pub(crate) fn acquire(&self) -> Option<FixedBuffer> {
         let free = self.inner.try_acquire_index()?;
         let (idx, offset) = self.locate(free);
-        let (chunk, _) = self.inner.chunks[idx as usize];
+        let chunk = self.inner.chunks[idx as usize].ptr;
         let end = offset + self.inner.size;
 
         Some(FixedBuffer {
@@ -151,16 +166,6 @@ impl FixedBuffersPool {
         let chunk = i / self.inner.bufs_per_chunk;
         let offset = (i % self.inner.bufs_per_chunk) * self.inner.size;
         (chunk as u16, offset)
-    }
-}
-
-impl Drop for FixedBufferPoolInner {
-    fn drop(&mut self) {
-        for (chunk, size) in self.chunks.iter_mut() {
-            if let Err(err) = unsafe { munmap(chunk.as_ptr() as *mut libc::c_void, *size) } {
-                error!("Failed to unmap provided buffer group memory: {err:#}");
-            }
-        }
     }
 }
 
@@ -313,4 +318,57 @@ pub enum Error {
 
     #[error("Fixed buffer count must be > 0")]
     BufferCountIsZero,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs, process::Command, thread};
+
+    use super::*;
+
+    #[test]
+    fn failed_chunk_allocation_releases_previous_mapping() {
+        const CHILD: &str = "ARCTIC_FIXED_MMAP_TEST_CHILD";
+        const CHUNK_SIZE: usize = (1 << 29) + 4096;
+
+        if env::var_os(CHILD).is_none() {
+            let thread = thread::current();
+            let name = thread.name().expect("test name");
+            let output = Command::new(env::current_exe().expect("test executable"))
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run mmap test in a child process");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let status = fs::read_to_string("/proc/self/status").expect("process status");
+        let virtual_kib: libc::rlim_t = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmSize:"))
+            .and_then(|value| value.split_whitespace().next())
+            .expect("VmSize")
+            .parse()
+            .expect("VmSize in KiB");
+        // A logical buffer of this size occupies one chunk. Leave room for only one.
+        let limit = virtual_kib * 1024 + (CHUNK_SIZE + (64 << 20)) as libc::rlim_t;
+        let limits = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: limit,
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limits) }, 0);
+
+        drop(FixedBuffersPool::new(CHUNK_SIZE, 1).expect("one chunk fits"));
+        assert!(matches!(
+            FixedBuffersPool::new(CHUNK_SIZE, 2),
+            Err(Error::CanNotAllocate(rustix::io::Errno::NOMEM)),
+        ));
+        drop(FixedBuffersPool::new(CHUNK_SIZE, 1).expect("the failed pool released its chunk"));
+    }
 }
