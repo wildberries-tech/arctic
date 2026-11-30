@@ -1,13 +1,11 @@
 use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::buffer::{BufferView, FixedBuffer};
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub const IORING_SEND_ZC_REPORT_USAGE: u16 = 8;
 pub const IORING_NOTIF_USAGE_ZC_COPIED: i32 = i32::MIN;
@@ -26,7 +24,7 @@ pub struct SendZc<T: BufferView> {
 }
 
 impl<T: BufferView + Unpin> Operation for SendZc<T> {
-    type Output = (Result<usize>, T);
+    type Output = (io::Result<usize>, T);
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::SendZc::new(
@@ -50,17 +48,14 @@ impl<T: BufferView + Unpin> Operation for SendZc<T> {
 
         // Preserve any error received in an earlier CQE.
         if let Some(err) = self.last_error {
-            return (Err(Error::from(err)).attach("SendZc"), self.buf);
+            return (Err(err), self.buf);
         }
 
         // Notifications contribute zero bytes. An ordinary final CQE contributes its
         // result in addition to bytes accumulated from intermediate completions.
         let (result, _) = c.into_parts();
 
-        let result = result
-            .map(|n| n + self.bytes)
-            .map_err(Error::from)
-            .attach("SendZc");
+        let result = result.map(|n| n + self.bytes);
 
         (result, self.buf)
     }
@@ -72,7 +67,7 @@ impl<T: BufferView + Unpin> Operation for SendZc<T> {
         }
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         (Err(e), self.buf)
     }
 }

@@ -20,12 +20,10 @@ use std::io::Error as IoError;
 use std::result::Result as StdResult;
 
 pub use arctic_macros::test;
-use error_stack::Report;
 pub use io_uring;
 
 use crate::buffer::{FixedBuffer, SharedBufferRing};
 pub use crate::task::JoinHandle;
-use runtime::with_current;
 pub use runtime::{Builder, IoUringOptions, Runtime, time};
 pub use utils::yield_now;
 
@@ -34,7 +32,7 @@ where
     F: Future + 'static,
     F::Output: 'static,
 {
-    with_current(|rt| rt.spawn(f)).flatten()
+    Runtime::with_current(|rt| rt.spawn(f)).flatten()
 }
 
 /// Spawn a task that may borrow non-`'static` data.
@@ -62,7 +60,7 @@ where
     F: Future + 'a,
     F::Output: 'a,
 {
-    with_current(|rt| {
+    Runtime::with_current(|rt| {
         // SAFETY: The caller must uphold the scoped-spawn lifetime contract.
         unsafe { rt.spawn_scoped(f) }
     })
@@ -70,11 +68,11 @@ where
 }
 
 pub fn acquire_fixed_buffer() -> Result<FixedBuffer> {
-    with_current(|rt| rt.aquire_fixed_buffer())?
+    Runtime::with_current(|rt| rt.aquire_fixed_buffer())?
 }
 
 pub fn acquire_provided_group(size: usize) -> Result<SharedBufferRing> {
-    with_current(|rt| rt.aquire_buffer_ring(size))?
+    Runtime::with_current(|rt| rt.aquire_buffer_ring(size))?
 }
 
 pub fn errno() -> Errno {
@@ -113,7 +111,7 @@ impl From<Errno> for libc::c_int {
     }
 }
 
-pub type Result<T> = StdResult<T, Report<Error>>;
+pub type Result<T> = StdResult<T, Error>;
 
 // TODO(metric): Map Error variants to stable, low-cardinality labels for error counters.
 #[derive(Debug, thiserror::Error)]
@@ -121,36 +119,48 @@ pub type Result<T> = StdResult<T, Report<Error>>;
 pub enum Error {
     #[error("No runtime in current thread")]
     NoRuntime,
-    #[error("IO error: {0}")]
-    Io(Errno),
-    #[error("Address family not supported")]
-    AddressFamilyNotSupported,
-    #[error("Attempted to own a non-unique shared fd")]
-    OwnFd,
-    #[error("Cast a string to CString")]
-    CString,
-    #[error("Remote task panic")]
-    RemoteTaskPanic,
-    #[error("Allocation failed")]
-    AllocationFailed,
-    #[error("Buffer error")]
-    Buffer,
-    #[error("Time error")]
-    Time,
+    #[error("Failed to access the current runtime: {0}")]
+    RuntimeAccess(#[from] std::thread::AccessError),
+    #[error("I/O error: {0}")]
+    Io(#[from] IoError),
+    #[error("Failed to build io_uring: {0}")]
+    BuildIoUring(#[source] IoError),
+    #[error("Failed to build the scheduler: {0}")]
+    BuildScheduler(#[source] IoError),
+    #[error("Failed to wait for io_uring completions: {0}")]
+    WaitIoUring(#[source] IoError),
+    #[error("Failed to submit the runtime wakeup read: {0}")]
+    SubmitWakeup(#[source] IoError),
+    #[error("No pending operation for CQE user_data {0}")]
+    MissingOperation(u64),
+    #[error("No provided buffer group for CQE user_data {0}")]
+    MissingProvidedBufferGroup(u64),
+    #[error("Invalid completion list index {0}")]
+    InvalidCompletionIndex(usize),
+    #[error("Fixed buffers are disabled")]
+    FixedBuffersDisabled,
+    #[error("No fixed buffers are available")]
+    FixedBuffersExhausted,
+    #[error("Fixed buffer pool: {0}")]
+    FixedBuffers(#[from] buffer::FixedBufferError),
+    #[error("Failed to register fixed buffers: {0}")]
+    RegisterFixedBuffers(#[source] IoError),
+    #[error("Provided buffer pool: {0}")]
+    ProvidedBuffers(#[from] buffer::ProvidedBufferError),
+    #[error("Invalid buffer slice: {0}")]
+    Slice(#[from] buffer::SliceError),
+    #[error("Timer error: {0}")]
+    Timer(#[from] time::TimerError),
     #[error("Timeout")]
     Timeout,
-    #[error("Internal")]
-    Internal,
-    #[error("Shutdown")]
+    #[error("Allocation failed")]
+    AllocationFailed,
+    #[error("Remote task panic: {0}")]
+    RemoteTaskPanic(String),
+    #[error("Task output is missing")]
+    MissingTaskOutput,
+    #[error("Task was shut down")]
     Shutdown,
-    #[error("Cancelled")]
-    Cancelled,
-}
-
-impl From<IoError> for Error {
-    fn from(err: IoError) -> Self {
-        Self::Io(Errno::from(err))
-    }
 }
 
 #[cfg(test)]

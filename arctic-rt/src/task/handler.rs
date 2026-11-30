@@ -4,8 +4,6 @@ use std::rc::Rc;
 use std::task::Context;
 use std::task::Poll;
 
-use error_stack::ResultExt;
-
 use crate::Error;
 use crate::Result;
 use crate::task::TaskRef;
@@ -18,7 +16,7 @@ use crate::task::header::SHUTDOWN;
 ///
 /// The HANDLE flag records an active joiner. Once OUTPUT is set, polling takes the
 /// stored `Result<T>`. Otherwise polling replaces the task's single waiter waker.
-/// SHUTDOWN is reported as `Error::Internal`. The lifetime parameter carries the
+/// SHUTDOWN is reported as `Error::Shutdown`. The lifetime parameter carries the
 /// borrow constraints of scoped tasks. The `Rc` marker keeps the handle !Send/!Sync.
 ///
 /// Dropping an ordinary pending handle detaches its task. Dropping a scoped handle
@@ -74,7 +72,7 @@ impl<'a, T> Future for JoinHandle<'a, T> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.task.flags() & SHUTDOWN != 0 {
-            Poll::Ready(Err(Error::Internal).attach("SHUTDOWN flag set"))
+            Poll::Ready(Err(Error::Shutdown))
         } else if self.task.flags() & OUTPUT != 0 {
             // Fast-path: output is available (task has completed and output has not been consumed).
             //
@@ -95,10 +93,7 @@ impl<'a, T> Future for JoinHandle<'a, T> {
 
                 // If `OUTPUT` was set but `read_output` fails to produce `Ready`,
                 // it indicates a broken invariant (e.g., output already taken).
-                Poll::Pending => Poll::Ready(
-                    Err(Error::Internal)
-                        .attach("OUTPUT invariant violated: read_output returned Pending"),
-                ),
+                Poll::Pending => Poll::Ready(Err(Error::MissingTaskOutput)),
             }
         } else {
             // Output is not available yet: register/replace the joiner's waker.

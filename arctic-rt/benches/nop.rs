@@ -60,7 +60,7 @@ fn bench_nop_arctic(c: &mut Criterion) {
 
                             for _ in 0..nops_per_task {
                                 let started_at = Instant::now();
-                                black_box(Op::nop().await.expect("await nop").expect("nop"));
+                                black_box(Op::nop().await.flatten().expect("nop"));
                                 let elapsed = started_at.elapsed();
                                 *total_duration.borrow_mut() += elapsed;
                             }

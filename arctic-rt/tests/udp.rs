@@ -16,7 +16,7 @@ fn udp_send_recv_vec() {
             let mut msg = MsgHdr::new();
             msg.add_buffer(message_to_send);
             msg.set_addr(Some(peer_addr));
-            let (result, _) = socket.send_msg(msg, 0, 0).await.expect("op");
+            let (result, _) = socket.send_msg(msg, 0, 0).await.expect("op submitted");
 
             let len = result.expect("send msg to peer");
             assert_eq!(len, message_to_send_len);
@@ -25,7 +25,9 @@ fn udp_send_recv_vec() {
             let mut msg = MsgHdr::new();
             msg.add_buffer(buf);
             msg.set_addr(Some(peer_addr));
-            let (result, mut msg) = Op::recv_msg(socket.fd(), msg, 0, 0).await.expect("op");
+            let (result, mut msg) = Op::recv_msg(socket.fd(), msg, 0, 0)
+                .await
+                .expect("op submitted");
             let len = result.expect("recv message from peer");
             let buffer = msg.pop_buffer().expect("buffer");
             assert_eq!(len, message_to_recv.len());
@@ -48,7 +50,7 @@ fn udp_send_recv_fixed() {
             let mut msg = MsgHdr::new();
             msg.add_buffer(slice);
             msg.set_addr(Some(peer_addr));
-            let (result, mut msg) = socket.send_msg(msg, 0, 0).await.expect("op");
+            let (result, mut msg) = socket.send_msg(msg, 0, 0).await.expect("op submitted");
             let len = result.expect("send msg to peer");
             assert_eq!(len, message_to_send_len);
 
@@ -56,7 +58,9 @@ fn udp_send_recv_fixed() {
             let mut msg = MsgHdr::new();
             msg.add_buffer(buf);
             msg.set_addr(Some(peer_addr));
-            let (result, mut msg) = Op::recv_msg(socket.fd(), msg, 0, 0).await.expect("op");
+            let (result, mut msg) = Op::recv_msg(socket.fd(), msg, 0, 0)
+                .await
+                .expect("op submitted");
             let len = result.expect("recv message from peer");
             let ret_buf = msg.pop_buffer().expect("buffer");
             assert_eq!(len, message_to_recv.len());

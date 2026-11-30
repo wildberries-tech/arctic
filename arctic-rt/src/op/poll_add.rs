@@ -1,11 +1,10 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, MultiShot, Op, Operation, StreamOperation};
-use crate::{Error, Result};
 
 #[derive(Debug)]
 pub struct PollAdd {
@@ -16,7 +15,7 @@ pub struct PollAdd {
 
 impl Operation for PollAdd {
     // Both modes return the readiness-event mask from the CQE result.
-    type Output = Result<u32>;
+    type Output = io::Result<u32>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::PollAdd::new(types::Fd(self.fd.as_raw_fd()), self.flags)
@@ -26,25 +25,17 @@ impl Operation for PollAdd {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        result
-            .map(|events| events as u32)
-            .map_err(Error::from)
-            .attach("PollAdd")
+        result.map(|events| events as u32)
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }
 
 impl StreamOperation for PollAdd {
     fn on_cqe(&mut self, cqe: CqeResult) -> Option<Self::Output> {
-        Some(
-            cqe.result
-                .map(|events| events as u32)
-                .map_err(Error::from)
-                .attach("Multishot poll failed"),
-        )
+        Some(cqe.result.map(|events| events as u32))
     }
 }
 

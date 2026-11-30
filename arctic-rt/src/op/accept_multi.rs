@@ -1,11 +1,10 @@
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 /// Unfinished multishot accept request represented by a single-result `Op`.
 /// This wrapper has no `StreamOperation` implementation. Only the final CQE
@@ -20,7 +19,7 @@ pub(crate) struct AcceptMulti {
 
 impl Operation for AcceptMulti {
     // Return the descriptor and flags from the final completion.
-    type Output = Result<(SharedFd, u32)>;
+    type Output = io::Result<(SharedFd, u32)>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::AcceptMulti::new(types::Fd(self.fd.as_raw_fd()))
@@ -31,12 +30,12 @@ impl Operation for AcceptMulti {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (res, flags) = c.into_parts();
-        let fd = res.map_err(Error::from).attach("AccceptMulti")? as RawFd;
+        let fd = res? as RawFd;
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok((SharedFd::from(owned), flags))
     }
 
-    fn error(self, err: Report<Error>) -> Self::Output {
+    fn error(self, err: io::Error) -> Self::Output {
         Err(err)
     }
 }

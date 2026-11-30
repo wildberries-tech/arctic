@@ -1,7 +1,7 @@
 //! Runtime timers and time limits for futures.
 //!
-//! `Timer::after` and `Timer::until` use the current runtime and return `Result<Timer>`.
-//! A timer is a future yielding `Result<()>`. Registration starts when it is polled.
+//! Timer creation uses the current runtime and can fail with TimerError.
+//! A timer yields a result with TimerError. Registration starts when it is polled.
 //! `Timer::never` always remains pending and does not require a current runtime.
 //!
 //! `TimeoutBackendConfig` selects the backend:
@@ -27,23 +27,47 @@ mod timeout;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::pin::Pin;
 use std::rc::Weak;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use error_stack::ResultExt;
 use futures::future::FusedFuture;
 use io_uring::types::TimeoutFlags;
-use thiserror::Error;
 
 use crate::op::{Op, timeout::Timeout as TimeoutOp};
-use crate::{Error, Result, Runtime, runtime};
+use crate::{Runtime, runtime};
 
 use self::time_slot::Slot;
 use self::time_wheel::TimeWheel;
 pub use self::timeout::{Timeout, TimeoutExt};
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TimerError {
+    #[error("No runtime in current thread")]
+    NoRuntime,
+    #[error("Failed to access the current runtime: {0}")]
+    RuntimeAccess(#[from] std::thread::AccessError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("Timer duration is out of range: {0:?}")]
+    InvalidDuration(Duration),
+    #[error("Timer reactor has shut down")]
+    ReactorGone,
+    #[error("Slot duration exceeds the window")]
+    SlotDurationExceedsWindow,
+    #[error("Time line has not started")]
+    BeforeTimeLine,
+    #[error("Time line is over")]
+    AfterTimeLine,
+    #[error("Timer deadline precedes the last check")]
+    DeadlineInPast,
+    #[error("Missing time line at index {0}")]
+    MissingTimeLine(usize),
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, PartialOrd, Ord)]
 pub struct TimerId(u64);
@@ -80,23 +104,21 @@ pub struct Timer {
 }
 
 impl Timer {
-    pub fn after(duration: Duration) -> Result<Self> {
+    pub fn after(duration: Duration) -> Result<Self, TimerError> {
         Self::until(
             Instant::now()
                 .checked_add(duration)
-                .ok_or(Error::Time)
-                .attach("Invalid duration: {duration:?}")?,
+                .ok_or(TimerError::InvalidDuration(duration))?,
         )
     }
 
-    pub fn until(until: Instant) -> Result<Self> {
-        Ok(Self {
-            id: None,
-            inner: runtime::with_current(Runtime::reactor_weak)
-                .attach("Failed to get reactor")?
-                .map(|reactor| SleepInner::Reactor { until, reactor })
-                .unwrap_or_else(|| SleepInner::IoUring { until, op: None }),
-        })
+    pub fn until(until: Instant) -> Result<Self, TimerError> {
+        let reactor = runtime::with_current(Runtime::reactor_weak)?.ok_or(TimerError::NoRuntime)?;
+        let inner = reactor
+            .map(|reactor| SleepInner::Reactor { until, reactor })
+            .unwrap_or(SleepInner::IoUring { until, op: None });
+
+        Ok(Self { id: None, inner })
     }
 
     pub fn never() -> Self {
@@ -120,7 +142,7 @@ impl Timer {
 }
 
 impl Future for Timer {
-    type Output = Result<()>;
+    type Output = Result<(), TimerError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -139,8 +161,7 @@ impl Future for Timer {
                         until: *until,
                         op: None,
                     };
-                    result??;
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(result.flatten().map_err(TimerError::from));
                 }
 
                 SleepInner::Reactor { until, reactor } => {
@@ -154,7 +175,7 @@ impl Future for Timer {
                     if let Some(reactor) = reactor.upgrade() {
                         reactor.borrow_mut().update_timer(this, waker)?;
                     } else {
-                        return Poll::Ready(Err(Error::Internal).attach("Reactor is dead"));
+                        return Poll::Ready(Err(TimerError::ReactorGone));
                     }
 
                     // A successful reactor update assigns an ID.
@@ -224,7 +245,7 @@ pub(crate) struct Reactor {
 }
 
 impl Reactor {
-    pub(crate) fn process_timers(&mut self) -> Result<()> {
+    pub(crate) fn process_timers(&mut self) -> Result<(), TimerError> {
         if self.next_check.is_none() && self.timers.is_empty() {
             trace!("No sheduled timers");
             return Ok(());
@@ -250,7 +271,7 @@ impl Reactor {
         self.next_check = self.timers.next_check();
     }
 
-    fn update_timer(&mut self, timer: &mut Timer, waker: &Waker) -> Result<()> {
+    fn update_timer(&mut self, timer: &mut Timer, waker: &Waker) -> Result<(), TimerError> {
         let id = timer.id.unwrap_or_else(|| {
             let id = TimerId::next();
             timer.id = Some(id);
@@ -273,9 +294,10 @@ impl Reactor {
 }
 
 pub trait TimerBackend {
-    fn wake_ready(&mut self, now: Instant) -> Result<()>;
+    fn wake_ready(&mut self, now: Instant) -> Result<(), TimerError>;
     fn next_check(&self) -> Option<Instant>;
-    fn update_timer(&mut self, id: TimerId, when: Instant, waker: &Waker) -> Result<()>;
+    fn update_timer(&mut self, id: TimerId, when: Instant, waker: &Waker)
+    -> Result<(), TimerError>;
     fn remove_timer(&mut self, id: TimerId, when: Instant);
     fn is_empty(&self) -> bool;
 }
@@ -296,7 +318,7 @@ impl BtreeMapTimers {
 }
 
 impl TimerBackend for BtreeMapTimers {
-    fn wake_ready(&mut self, now: Instant) -> Result<()> {
+    fn wake_ready(&mut self, now: Instant) -> Result<(), TimerError> {
         let pending = self.0.split_off(&Slot::with_id(TimerId(u64::MAX), now));
         let ready = std::mem::replace(&mut self.0, pending);
 
@@ -310,7 +332,12 @@ impl TimerBackend for BtreeMapTimers {
         self.0.keys().next().map(|slot| slot.when())
     }
 
-    fn update_timer(&mut self, id: TimerId, when: Instant, waker: &Waker) -> Result<()> {
+    fn update_timer(
+        &mut self,
+        id: TimerId,
+        when: Instant,
+        waker: &Waker,
+    ) -> Result<(), TimerError> {
         self.0
             .entry(Slot::with_id(id, when))
             .and_modify(|w| {
@@ -403,7 +430,7 @@ pub(super) enum TimeoutBackend {
 }
 
 impl TimerBackend for TimeoutBackend {
-    fn wake_ready(&mut self, now: Instant) -> Result<()> {
+    fn wake_ready(&mut self, now: Instant) -> Result<(), TimerError> {
         match self {
             TimeoutBackend::BtreeMap(timers) => timers.wake_ready(now),
             TimeoutBackend::TimeWheel(timers) => timers.wake_ready(now),
@@ -417,7 +444,12 @@ impl TimerBackend for TimeoutBackend {
         }
     }
 
-    fn update_timer(&mut self, id: TimerId, when: Instant, waker: &Waker) -> Result<()> {
+    fn update_timer(
+        &mut self,
+        id: TimerId,
+        when: Instant,
+        waker: &Waker,
+    ) -> Result<(), TimerError> {
         match self {
             TimeoutBackend::BtreeMap(timers) => timers.update_timer(id, when, waker),
             TimeoutBackend::TimeWheel(timers) => timers.update_timer(id, when, waker),

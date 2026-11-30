@@ -1,8 +1,8 @@
+use std::ops::{Bound, RangeBounds};
+
 use bytes::Buf;
-use error_stack::ResultExt;
 
 use crate::buffer::{BufferView, BufferViewMut};
-use crate::{Error, Result};
 
 #[derive(Clone, Debug)]
 pub struct Slice<T> {
@@ -30,7 +30,7 @@ impl<T> Slice<T> {
 }
 
 pub trait SliceTrait: Sized + BufferView {
-    fn slice(self, range: impl std::ops::RangeBounds<usize>) -> Result<Slice<Self>>;
+    fn slice(self, range: impl RangeBounds<usize>) -> Result<Slice<Self>, SliceError>;
 }
 
 impl<T: BufferView> AsRef<[u8]> for Slice<T> {
@@ -45,106 +45,44 @@ impl<T: BufferViewMut> AsMut<[u8]> for Slice<T> {
     }
 }
 
+fn slice_bounds(range: impl RangeBounds<usize>, len: usize) -> Result<(usize, usize), SliceError> {
+    let start = match range.start_bound() {
+        Bound::Included(&n) => n,
+        Bound::Excluded(&n) => n.checked_add(1).ok_or(SliceError::BoundOverflow)?,
+        Bound::Unbounded => 0,
+    };
+
+    let end = match range.end_bound() {
+        Bound::Included(&n) => n.checked_add(1).ok_or(SliceError::BoundOverflow)?,
+        Bound::Excluded(&n) => n,
+        Bound::Unbounded => len,
+    };
+    if end > len {
+        return Err(SliceError::EndOutOfBounds { end, len });
+    }
+    if start > end {
+        return Err(SliceError::ReversedRange { start, end });
+    }
+
+    Ok((start, end))
+}
+
 impl<T: BufferView> SliceTrait for T {
-    fn slice(self, range: impl std::ops::RangeBounds<usize>) -> Result<Slice<Self>> {
-        use std::ops::Bound;
-
-        let start = match range.start_bound() {
-            Bound::Included(&n) => n,
-            Bound::Excluded(&n) => match n.checked_add(1) {
-                Some(n) => n,
-                None => return Err(Error::Internal).attach("Out of range"),
-            },
-            Bound::Unbounded => 0,
-        };
-
-        let len = BufferView::init(&self);
-
-        if start > len {
-            return Err(Error::Internal)
-                .attach_with(|| format!("Start = {start} must be <= len = {len}"));
-        }
-
-        let end = match range.end_bound() {
-            Bound::Included(&n) => match n.checked_add(1) {
-                Some(n) => n,
-                None => return Err(Error::Internal).attach("Out of range"),
-            },
-            Bound::Excluded(&n) => n,
-            Bound::Unbounded => len,
-        };
-
-        if end > len {
-            return Err(Error::Internal)
-                .attach_with(|| format!("End = {end} must be <= len = {len}"));
-        }
-
-        if start > end {
-            return Err(Error::Internal).attach(format!(
-                "Start = {} must be <= end = {}; {:?}..{:?}",
-                start,
-                end,
-                range.start_bound(),
-                range.end_bound()
-            ));
-        }
-
+    fn slice(self, range: impl RangeBounds<usize>) -> Result<Slice<Self>, SliceError> {
+        let (start, end) = slice_bounds(range, BufferView::init(&self))?;
         Ok(Slice::new(self, start, end))
     }
 }
 
 // Flatten a subslice into the original buffer by translating relative offsets.
 impl<T: BufferView> Slice<T> {
-    pub fn slice(self, range: impl std::ops::RangeBounds<usize>) -> Result<Slice<T>> {
-        use std::ops::Bound;
-
-        let rel_start = match range.start_bound() {
-            Bound::Included(&n) => n,
-            Bound::Excluded(&n) => match n.checked_add(1) {
-                Some(n) => n,
-                None => return Err(Error::Internal).attach("Out of range"),
-            },
-            Bound::Unbounded => 0,
-        };
-
-        let (tstart, tend) = (self.start, self.end);
-        let rel_len = self.init();
-
-        if rel_start > rel_len {
-            return Err(Error::Internal)
-                .attach_with(|| format!("Rel_start = {rel_start} must be <= rel_len = {rel_len}"));
-        }
-
-        let rel_end = match range.end_bound() {
-            Bound::Included(&n) => match n.checked_add(1) {
-                Some(n) => n,
-                None => return Err(Error::Internal).attach("Out of range"),
-            },
-            Bound::Excluded(&n) => n,
-            Bound::Unbounded => rel_len,
-        };
-
-        if rel_end > rel_len {
-            return Err(Error::Internal).attach(format!(
-                "Rel_end = {rel_end} must be <= rel_len = {rel_len}"
-            ));
-        }
-
-        if rel_start > rel_end {
-            return Err(Error::Internal).attach(format!(
-                "Rel_start = {rel_start} must be <= rel_end = {rel_end}"
-            ));
-        }
-
-        let start = tstart + rel_start;
-        let end = tstart + rel_end;
-
-        // Keep the translated range within the original slice.
-        if end > tend {
-            return Err(Error::Internal).attach(format!("End = {end} must be <= tend = {tend}"));
-        }
-
-        Ok(Slice::new(self.into_inner(), start, end))
+    pub fn slice(self, range: impl RangeBounds<usize>) -> Result<Slice<T>, SliceError> {
+        let (start, end) = slice_bounds(range, self.len())?;
+        Ok(Slice::new(
+            self.buffer,
+            self.start + start,
+            self.start + end,
+        ))
     }
 }
 
@@ -191,6 +129,17 @@ where
     fn advance(&mut self, cnt: usize) {
         self.start += cnt;
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SliceError {
+    #[error("Slice bound exceeds usize::MAX")]
+    BoundOverflow,
+    #[error("Slice end {end} exceeds length {len}")]
+    EndOutOfBounds { end: usize, len: usize },
+    #[error("Slice start {start} exceeds end {end}")]
+    ReversedRange { start: usize, end: usize },
 }
 
 #[cfg(test)]

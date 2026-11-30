@@ -1,14 +1,12 @@
 use std::ffi::CString;
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::SocketAddr;
 use std::path::Path;
 
-use error_stack::ResultExt;
-
 use crate::io::{SharedFd, traits::Device};
 use crate::op::Op;
-use crate::{Error, Result, errno};
 
 #[derive(Clone, Debug)]
 pub struct UnixSocket {
@@ -21,10 +19,9 @@ impl UnixSocket {
         Self { fd, path: None }
     }
 
-    pub async fn build(path: impl AsRef<Path>) -> Result<Self> {
+    pub async fn build(path: impl AsRef<Path>) -> io::Result<Self> {
         let path_c = CString::new(path.as_ref().as_os_str().as_bytes())
-            .change_context(Error::CString)
-            .attach("Path contains internal null byte")?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
         let fd = Op::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0).await??;
 
@@ -34,9 +31,9 @@ impl UnixSocket {
         })
     }
 
-    pub async fn bind(&self) -> Result<()> {
+    pub async fn bind(&self) -> io::Result<()> {
         let Some(path) = &self.path else {
-            return Err(Error::Internal).attach("Called bind on accepted socket");
+            return Err(io::Error::other("Cannot bind an accepted Unix socket"));
         };
 
         unsafe { libc::unlink(path.as_ptr()) };
@@ -46,7 +43,10 @@ impl UnixSocket {
         let path_bytes = path.as_bytes_with_nul();
 
         if path_bytes.len() > addr.sun_path.len() {
-            return Err(Error::CString).attach("Socket path is too long for sockaddr_un");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unix socket path is too long for sockaddr_un",
+            ));
         }
 
         unsafe {
@@ -69,22 +69,22 @@ impl UnixSocket {
         };
 
         if bind_res < 0 {
-            return Err(Error::Io(errno())).attach("Bind");
+            return Err(io::Error::last_os_error());
         }
 
         Ok(())
     }
 
-    pub async fn listen(&self, backlog_len: libc::c_int) -> Result<()> {
+    pub async fn listen(&self, backlog_len: libc::c_int) -> io::Result<()> {
         let code = unsafe { libc::listen(self.fd.as_raw_fd(), backlog_len) };
         if code != 0 {
-            return Err(Error::Io(errno())).attach("Listen");
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
-    pub async fn accept(&self) -> Result<(UnixSocket, Option<SocketAddr>)> {
-        Op::accept_unix(&self.fd).await?
+    pub async fn accept(&self) -> io::Result<(UnixSocket, Option<SocketAddr>)> {
+        Op::accept_unix(&self.fd).await.flatten()
     }
 }
 

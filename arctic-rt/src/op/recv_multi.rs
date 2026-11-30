@@ -1,11 +1,11 @@
-use error_stack::{Report, ResultExt};
-use io_uring::{squeue, types};
+use std::io;
 use std::os::fd::AsRawFd;
+
+use io_uring::{squeue, types};
 
 use crate::buffer::{ProvidedBuffer, SharedBufferRing};
 use crate::io::SharedFd;
 use crate::op::{CqeResult, MultiShot, Op, Operation, StreamOperation};
-use crate::{Error, Result};
 
 #[derive(Debug)]
 pub struct RecvMulti {
@@ -15,7 +15,7 @@ pub struct RecvMulti {
 }
 
 impl Operation for RecvMulti {
-    type Output = Result<ProvidedBuffer>;
+    type Output = io::Result<ProvidedBuffer>;
 
     fn sqe(&mut self) -> squeue::Entry {
         io_uring::opcode::RecvMulti::new(types::Fd(self.fd.as_raw_fd()), self.gid)
@@ -26,11 +26,11 @@ impl Operation for RecvMulti {
     fn complete(self, mut c: CqeResult) -> Self::Output {
         let buffer = c.take_buffer();
         let (result, _) = c.into_parts();
-        result.map_err(Error::from).attach("RecvMulti")?;
-        buffer.ok_or(Error::Buffer).attach("No provided buffer")
+        result?;
+        buffer.ok_or_else(|| io::Error::other("No provided buffer"))
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }
@@ -39,7 +39,7 @@ impl StreamOperation for RecvMulti {
     fn on_cqe(&mut self, mut cqe: CqeResult) -> Option<Self::Output> {
         let buffer = cqe.take_buffer();
         match cqe.result {
-            Err(error) => Some(Err(Error::from(error)).attach("RecvMulti")),
+            Err(error) => Some(Err(error)),
             // The runtime already set the view to this CQE's byte range.
             Ok(_) => buffer.map(Ok),
         }
@@ -47,7 +47,7 @@ impl StreamOperation for RecvMulti {
 }
 
 impl Op<RecvMulti, MultiShot> {
-    pub fn recv_multi(fd: &SharedFd, ring: SharedBufferRing, flags: i32) -> Result<Self> {
+    pub fn recv_multi(fd: &SharedFd, ring: SharedBufferRing, flags: i32) -> io::Result<Self> {
         Ok(Op::submit_with_provided(
             RecvMulti {
                 fd: fd.clone(),

@@ -26,11 +26,11 @@ mod slice;
 use bytes::{Bytes, BytesMut};
 use std::ptr::NonNull;
 
-pub use fixed::FixedBuffer;
 pub(crate) use fixed::FixedBuffersPool;
-pub use provided::{BufferRing, ProvidedBuffer, SharedBufferRing};
+pub use fixed::{Error as FixedBufferError, FixedBuffer};
+pub use provided::{BufferRing, Error as ProvidedBufferError, ProvidedBuffer, SharedBufferRing};
 pub(crate) use provided::{DEFAULT_MIN_AVAILABLE_BUFFERS, ProvidedBufferPool};
-pub use slice::{Slice, SliceTrait};
+pub use slice::{Slice, SliceError, SliceTrait};
 
 fn as_slice<'a>(ptr: NonNull<u8>, start: usize, end: usize) -> &'a [u8] {
     let ptr = unsafe { ptr.as_ptr().add(start) };

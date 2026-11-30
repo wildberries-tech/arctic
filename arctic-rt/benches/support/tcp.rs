@@ -24,7 +24,7 @@ impl BenchStream for arctic_rt::io::SharedFd {
 
         let (result, view) = arctic_rt::op::Op::recv(self, view, 0)
             .await
-            .expect("Arctic recv CQE");
+            .expect("Arctic operation submitted");
         (result.expect("Arctic recv"), view.into_inner())
     }
 
@@ -36,7 +36,7 @@ impl BenchStream for arctic_rt::io::SharedFd {
 
         let (result, view) = arctic_rt::op::Op::send(self, view, 0)
             .await
-            .expect("Arctic send CQE");
+            .expect("Arctic operation submitted");
         (result.expect("Arctic send"), view.into_inner())
     }
 }

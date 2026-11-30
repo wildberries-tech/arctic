@@ -1,13 +1,12 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::squeue::Entry as Sqe;
 use io_uring::types::Fd;
 
 use crate::buffer::BufferViewMut;
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct Read<T: BufferViewMut> {
     fd: SharedFd,
@@ -16,7 +15,7 @@ pub struct Read<T: BufferViewMut> {
 }
 
 impl<T: BufferViewMut + Unpin> Operation for Read<T> {
-    type Output = (Result<usize>, T);
+    type Output = (io::Result<usize>, T);
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::Read::new(
@@ -30,10 +29,10 @@ impl<T: BufferViewMut + Unpin> Operation for Read<T> {
 
     fn complete(self, cqe: CqeResult) -> Self::Output {
         let (result, _) = cqe.into_parts();
-        (result.map_err(Error::from).attach("Read"), self.buf)
+        (result, self.buf)
     }
 
-    fn error(self, err: Report<Error>) -> Self::Output {
+    fn error(self, err: io::Error) -> Self::Output {
         (Err(err), self.buf)
     }
 }

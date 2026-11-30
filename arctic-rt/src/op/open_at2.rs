@@ -1,14 +1,13 @@
 use std::ffi::CString;
+use std::io;
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-use error_stack::{Report, ResultExt};
 use io_uring::squeue::Entry as Sqe;
 use io_uring::types::{self, Fd};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub(crate) struct OpenAt2 {
     dirfd: Fd,
@@ -18,7 +17,7 @@ pub(crate) struct OpenAt2 {
 }
 
 impl Operation for OpenAt2 {
-    type Output = Result<SharedFd>;
+    type Output = io::Result<SharedFd>;
 
     fn sqe(&mut self) -> Sqe {
         // TODO: Give how stable backing storage across moves and retain the directory
@@ -30,14 +29,14 @@ impl Operation for OpenAt2 {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        let fd = result.map_err(Error::from).attach("OpenAt2")? as RawFd;
+        let fd = result? as RawFd;
         // A normal open returns an OS fd, but file_index requests a registered slot.
         // TODO: Handle registered-file results separately. Wrapping those as OwnedFd
         // can take ownership of an unrelated process descriptor.
         Ok(SharedFd::from(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }
@@ -48,10 +47,9 @@ impl Op<OpenAt2> {
         pathname: &str,
         how: types::OpenHow,
         file_index: Option<types::DestinationSlot>,
-    ) -> Result<Self> {
+    ) -> io::Result<Self> {
         let cpath = CString::new(pathname)
-            .change_context(Error::CString)
-            .attach("Pathname")?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
         Ok(Op::submit(OpenAt2 {
             dirfd: Fd(dirfd.as_raw_fd()),

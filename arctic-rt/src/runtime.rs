@@ -8,15 +8,16 @@ pub mod time;
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::exit;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::thread::AccessError;
 use std::time::{Duration, Instant};
 
-use error_stack::{IntoReport, ResultExt};
 use futures::pin_mut;
 use io_uring::IoUring;
 use io_uring::squeue::{self, Flags};
@@ -24,8 +25,8 @@ use slab::Slab;
 use tracing::{trace, trace_span};
 
 use crate::buffer::{
-    DEFAULT_MIN_AVAILABLE_BUFFERS, FixedBuffer, FixedBuffersPool, ProvidedBufferPool,
-    SharedBufferRing,
+    DEFAULT_MIN_AVAILABLE_BUFFERS, FixedBuffer, FixedBufferError, FixedBuffersPool,
+    ProvidedBufferPool, SharedBufferRing,
 };
 use crate::op::{CqeEntry, CqeResult, Op, OpEntry};
 use crate::runtime::eventfd::WAKEUP_TOKEN;
@@ -46,22 +47,11 @@ thread_local! {
     static CURRENT: RefCell<Option<Runtime>> = RefCell::default();
 }
 
-pub(super) fn with_current<F, R>(f: F) -> Result<R>
+fn with_current<F, R>(f: F) -> std::result::Result<Option<R>, AccessError>
 where
     F: FnOnce(&Runtime) -> R,
 {
-    let maybe_result = CURRENT
-        .try_with(|current| current.borrow().as_ref().map(f))
-        .change_context(Error::Internal)
-        .attach("Failed to access current thread local runtime")?;
-
-    match maybe_result {
-        Some(r) => Ok(r),
-        None => {
-            error!("No runtime in current thread");
-            Err(Error::NoRuntime.into_report())
-        }
-    }
+    CURRENT.try_with(|current| current.borrow().as_ref().map(f))
 }
 
 #[derive(Clone)]
@@ -159,8 +149,7 @@ impl Runtime {
             }
 
             let Some(cx) = submitted.get_mut(key) else {
-                return Err(Error::Internal)
-                    .attach_with(|| format!("Get route from CQE user data: {}", cqe.user_data()));
+                return Err(Error::MissingOperation(cqe.user_data()));
             };
 
             // TODO(metric): On the final CQE (!more), decrement pending SQEs and record
@@ -173,7 +162,7 @@ impl Runtime {
                 // abandons the completion.
                 let Some(ref group) = cx.providers else {
                     // A selected buffer without its group violates the submission contract.
-                    return Err(Error::Buffer).attach("No provided buffer");
+                    return Err(Error::MissingProvidedBufferGroup(cqe.user_data()));
                 };
 
                 let kernel = io_uring::cqueue::buffer_more(cqe.flags());
@@ -263,7 +252,7 @@ impl Runtime {
                 .build()
                 .user_data(WAKEUP_TOKEN);
 
-            self.ring.submit(sqe)?;
+            self.ring.submit(sqe).map_err(Error::SubmitWakeup)?;
         }
         Ok(())
     }
@@ -322,7 +311,7 @@ impl Runtime {
     }
 
     pub fn with_current<F: FnOnce(&Self) -> R, R>(f: F) -> Result<R> {
-        with_current(f)
+        with_current(f)?.ok_or(Error::NoRuntime)
     }
 
     pub(crate) fn submitted_weak(&self) -> Weak<RefCell<Slab<OpEntry>>> {
@@ -337,7 +326,7 @@ impl Runtime {
         self.reactor.as_ref().map(Rc::downgrade)
     }
 
-    pub(crate) fn submit(&self, sqe: squeue::Entry) -> Result<usize> {
+    pub(crate) fn submit(&self, sqe: squeue::Entry) -> io::Result<usize> {
         let mut ud = self.submitted.borrow_mut();
         let entry = ud.vacant_entry();
         let key = entry.key();
@@ -354,7 +343,7 @@ impl Runtime {
         Ok(key)
     }
 
-    pub(crate) fn submit_and_forget(&self, sqe: squeue::Entry) -> Result<()> {
+    pub(crate) fn submit_and_forget(&self, sqe: squeue::Entry) -> io::Result<()> {
         let sqe = sqe.user_data(SKIP_SUCCESS_TOKEN).flags(Flags::SKIP_SUCCESS);
         {
             self.ring.submit(sqe)?;
@@ -368,7 +357,7 @@ impl Runtime {
         &self,
         sqe: squeue::Entry,
         ring: SharedBufferRing,
-    ) -> Result<usize> {
+    ) -> io::Result<usize> {
         let mut ud = self.submitted.borrow_mut();
         let entry = ud.vacant_entry();
         let key = entry.key();
@@ -392,11 +381,8 @@ impl Runtime {
 
     pub(crate) fn aquire_fixed_buffer(&self) -> Result<FixedBuffer> {
         match self.fixed.as_ref() {
-            Some(pool) => pool
-                .acquire()
-                .ok_or(Error::Buffer)
-                .attach("No fixed buffer"),
-            None => Err(Error::Buffer).attach("Fixed buffer not registered"),
+            Some(pool) => pool.acquire().ok_or(Error::FixedBuffersExhausted),
+            None => Err(Error::FixedBuffersDisabled),
         }
     }
 
@@ -462,8 +448,7 @@ impl Runtime {
                 // Ordinary completions must identify an existing pending slot.
                 submitted
                     .get_mut(key as usize)
-                    .ok_or(Error::Internal)
-                    .attach_with(|| format!("Get route from CQE user data: {}", cqe.user_data()))?;
+                    .ok_or(Error::MissingOperation(key))?;
 
                 if !io_uring::cqueue::more(cqe.flags()) {
                     submitted.remove(key as usize);
@@ -603,7 +588,7 @@ impl Builder {
             .as_ref()
             .is_some_and(|buffers| buffers.count == 0)
         {
-            return Err(Error::Buffer).attach("Fixed buffer count must be > 0");
+            return Err(FixedBufferError::BufferCountIsZero.into());
         }
         let mut builder = IoUring::builder();
 
@@ -652,8 +637,7 @@ impl Builder {
 
         let ring = builder
             .build(self.io_uring.buffer_entries.get())
-            .map_err(Error::from)
-            .attach("Build io_uring")?;
+            .map_err(Error::BuildIoUring)?;
 
         let ring = SharedRing::new(Rc::new(RefCell::new(ring)));
 
@@ -696,9 +680,7 @@ impl Builder {
             id: RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             ring,
             scheduler: Arc::new(
-                Scheduler::new_with(self.wake_batch_size)
-                    .map_err(Error::from)
-                    .attach("Build scheduler")?,
+                Scheduler::new_with(self.wake_batch_size).map_err(Error::BuildScheduler)?,
             ),
             submitted: Rc::default(),
             completed: Rc::default(),
@@ -976,7 +958,7 @@ mod tests {
                     ring.clone(),
                 )
                 .await
-                .expect("poll recv operation")
+                .expect("receive operation state")
                 .expect("receive response byte")
                 .1
                 .expect("kernel selected a provided buffer");
@@ -988,9 +970,10 @@ mod tests {
                 speculative.cancel();
                 let error = speculative
                     .await
+                    .expect("receive operation state")
                     .expect_err("speculative receive must be cancelled");
                 assert!(
-                    matches!(error.current_context(), crate::Error::Cancelled),
+                    error.raw_os_error() == Some(libc::ECANCELED),
                     "unexpected cancellation error: {error:#?}"
                 );
             }

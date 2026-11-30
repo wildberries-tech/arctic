@@ -1,7 +1,7 @@
-use error_stack::ResultExt;
+use std::io;
+
 use io_uring::types::Fd;
 
-use crate::Result;
 use crate::io::{SharedFd, traits::Device};
 use crate::op::Op;
 
@@ -10,9 +10,8 @@ pub struct File {
 }
 
 impl File {
-    pub async fn open(path: &str, flags: libc::c_int, mode: libc::mode_t) -> Result<Self> {
-        let op = Op::open_at(Fd(libc::AT_FDCWD), path, flags, mode)
-            .attach_with(|| format!("Open {path}"))?;
+    pub async fn open(path: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<Self> {
+        let op = Op::open_at(Fd(libc::AT_FDCWD), path, flags, mode)?;
 
         let fd = op.await??;
         Ok(File { fd })

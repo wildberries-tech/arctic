@@ -5,11 +5,9 @@ use std::rc::Rc;
 
 use bytes::buf::UninitSlice;
 use bytes::{Buf, BufMut};
-use error_stack::ResultExt;
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
 
 use crate::buffer::{IOBuffer, IOBufferMut, SplitBuffer, as_mut_slice, as_slice};
-use crate::{Error, Result};
 
 #[derive(Clone, Debug)]
 pub(crate) struct FixedBuffersPool {
@@ -68,14 +66,14 @@ impl Debug for FixedBufferPoolInner {
 
 impl FixedBuffersPool {
     /// Allocate logical buffers in anonymous mappings.
-    pub(crate) fn new(size: usize, count: usize) -> Result<Self> {
+    pub(crate) fn new(size: usize, count: usize) -> Result<Self, Error> {
         // Keep each registered mapping at or below 1 GiB.
         if size > (1 << 30) {
-            return Err(Error::Buffer).attach("Buffer size must be <= 1 Gb");
+            return Err(Error::BufferSizeTooLarge);
         }
 
         if size == 0 {
-            return Err(Error::Buffer).attach("Buffer size must be > 0");
+            return Err(Error::BufferSizeIsZero);
         }
 
         // Number of whole logical buffers that fit in a 1 GiB chunk.
@@ -96,8 +94,7 @@ impl FixedBuffersPool {
                     MapFlags::PRIVATE,
                 )
             }
-            .change_context(Error::Internal)
-            .attach("MMap anonymous")?;
+            .map_err(Error::CanNotAllocate)?;
 
             let ptr = unsafe { NonNull::new_unchecked(ptr.cast()) };
 
@@ -301,4 +298,19 @@ impl SplitBuffer for FixedBuffer {
         self.end = new_end;
         new_buffer
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Allocation error: {0}")]
+    CanNotAllocate(#[source] rustix::io::Errno),
+
+    #[error("Buffer size must be at most 1 Gb")]
+    BufferSizeTooLarge,
+
+    #[error("Buffer size must be > 0")]
+    BufferSizeIsZero,
+
+    #[error("Fixed buffer count must be > 0")]
+    BufferCountIsZero,
 }

@@ -1,11 +1,10 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct UringCmd16 {
     fd: SharedFd,
@@ -15,7 +14,7 @@ pub struct UringCmd16 {
 }
 
 impl Operation for UringCmd16 {
-    type Output = Result<usize>;
+    type Output = io::Result<usize>;
 
     fn sqe(&mut self) -> Sqe {
         let mut builder =
@@ -27,10 +26,10 @@ impl Operation for UringCmd16 {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        result.map_err(Error::from).attach("UringCmd16")
+        result
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }

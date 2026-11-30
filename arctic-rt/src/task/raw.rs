@@ -7,8 +7,6 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use error_stack::ResultExt;
-
 use crate::sync::{Arc, atomic::Ordering};
 
 use crate::runtime::scheduler::Scheduler;
@@ -213,12 +211,14 @@ impl<F: Future> RawTask<F> {
         let output = match poll {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
-            Err(panic) => Poll::Ready(Err(Error::RemoteTaskPanic).attach_with(move || {
-                format!(
-                    "Panic: {}",
-                    panic.downcast_ref::<&str>().copied().unwrap_or_default()
-                )
-            })),
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                Poll::Ready(Err(Error::RemoteTaskPanic(message.to_owned())))
+            }
         };
 
         if header.flags() & (SCOPED | HANDLE) == SCOPED {
@@ -732,10 +732,9 @@ mod tests {
         if panic {
             let error = result.unwrap_err();
             assert!(matches!(
-                error.current_context(),
-                crate::Error::RemoteTaskPanic
+                error,
+                crate::Error::RemoteTaskPanic(message) if message == "self-woken task panic"
             ));
-            assert!(format!("{error:?}").contains("self-woken task panic"));
         } else {
             assert_eq!(
                 output_drops.get(),

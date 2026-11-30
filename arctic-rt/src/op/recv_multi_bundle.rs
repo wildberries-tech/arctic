@@ -1,11 +1,10 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub(crate) struct RecvMultiBundle {
     fd: SharedFd,
@@ -14,7 +13,7 @@ pub(crate) struct RecvMultiBundle {
 }
 
 impl Operation for RecvMultiBundle {
-    type Output = Result<u32>; // CQE flags
+    type Output = io::Result<u32>; // CQE flags
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::RecvMultiBundle::new(types::Fd(self.fd.as_raw_fd()), self.buf_group)
@@ -24,10 +23,10 @@ impl Operation for RecvMultiBundle {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, flags) = c.into_parts();
-        result.map_err(Error::from).attach("RecvMultiBundle")?;
+        result?;
         Ok(flags)
     }
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }

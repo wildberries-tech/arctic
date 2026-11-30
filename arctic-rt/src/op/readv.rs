@@ -1,13 +1,12 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::squeue::Entry as Sqe;
 use io_uring::types::Fd;
 
 use crate::buffer::BufferViewMut;
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct Readv<T: BufferViewMut> {
     fd: SharedFd,
@@ -28,7 +27,7 @@ impl<T: BufferViewMut> Readv<T> {
 }
 
 impl<T: BufferViewMut + Unpin> Operation for Readv<T> {
-    type Output = (Result<usize>, Vec<T>);
+    type Output = (io::Result<usize>, Vec<T>);
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::Readv::new(
@@ -42,10 +41,10 @@ impl<T: BufferViewMut + Unpin> Operation for Readv<T> {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        (result.map_err(Error::from).attach("Readv"), self.bufs)
+        (result, self.bufs)
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         (Err(e), self.bufs)
     }
 }

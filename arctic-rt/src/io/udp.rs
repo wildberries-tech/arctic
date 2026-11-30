@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
@@ -7,16 +8,13 @@ use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use error_stack::{IntoReport, Report, ResultExt};
-
 use crate::buffer::{BufferView, BufferViewMut};
 use crate::io::SharedFd;
 use crate::io::msg::MsgHdr;
 use crate::io::socket::Socket;
 use crate::io::traits::{Device, SocketDevice};
 use crate::op::{Op, recv_msg::RecvMsg, send_msg::SendMsg};
-use crate::time::Timer;
-use crate::{Error, Result};
+use crate::time::{Timer, TimerError};
 
 #[derive(Debug, Clone, Copy)]
 pub struct TrafficClass {
@@ -314,8 +312,8 @@ where
         op: Op<SendMsg<B>>,
         meta: TransmitMeta,
     },
-    Ready(Option<(Result<usize>, Transmit<B>)>),
-    Failed(Option<(Report<Error>, Transmit<B>)>),
+    Ready(Option<(io::Result<usize>, Transmit<B>)>),
+    Failed(Option<(io::Error, Transmit<B>)>),
     Done,
 }
 
@@ -334,7 +332,10 @@ where
 
                 if wrong_dst_family || wrong_source_family {
                     SendDatagramState::Ready(Some((
-                        Err(Error::AddressFamilyNotSupported.into_report()),
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Address family not supported",
+                        )),
                         transmit,
                     )))
                 } else {
@@ -345,7 +346,9 @@ where
                                 transmit: Some(transmit),
                                 ipv4,
                             },
-                            Err(error) => SendDatagramState::Failed(Some((error, transmit))),
+                            Err(error) => {
+                                SendDatagramState::Failed(Some((io::Error::other(error), transmit)))
+                            }
                         },
                         None => prepare_send(&fd, transmit, ipv4),
                     }
@@ -362,7 +365,7 @@ impl<B> Future for SendDatagram<B>
 where
     B: BufferView + Unpin,
 {
-    type Output = Result<(Result<usize>, Transmit<B>)>;
+    type Output = io::Result<(io::Result<usize>, Transmit<B>)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -378,19 +381,20 @@ where
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(error)) => {
                         this.state = SendDatagramState::Done;
+                        let error = match error {
+                            TimerError::Io(error) => error,
+                            error => io::Error::other(error),
+                        };
                         return Poll::Ready(Err(error));
                     }
                     Poll::Ready(Ok(())) => {}
                 }
 
-                this.state = prepare_send(
-                    &this.fd,
-                    transmit
-                        .take()
-                        .ok_or_else(|| Error::Internal.into_report())
-                        .attach("send payload must be present")?,
-                    *ipv4,
-                );
+                let Some(transmit) = transmit.take() else {
+                    this.state = SendDatagramState::Done;
+                    return Poll::Ready(Err(io::Error::other("UDP datagram payload is missing")));
+                };
+                this.state = prepare_send(&this.fd, transmit, *ipv4);
                 continue;
             }
 
@@ -410,7 +414,7 @@ where
                     unreachable!()
                 };
                 let Some(payload) = msg.pop_buffer() else {
-                    return Poll::Ready(Err(Error::Buffer.into_report()));
+                    return Poll::Ready(Err(io::Error::other("UDP datagram payload is missing")));
                 };
 
                 return Poll::Ready(Ok((send_result, meta.with_payload(payload))));
@@ -516,10 +520,8 @@ pub struct UdpSocket {
 }
 
 impl UdpSocket {
-    pub async fn unbound(local_addr: SocketAddr) -> Result<Self> {
-        let socket = Socket::build_udp(local_addr)
-            .await
-            .attach_with(|| format!("Build UDP socket {local_addr}"))?;
+    pub async fn unbound(local_addr: SocketAddr) -> io::Result<Self> {
+        let socket = Socket::build_udp(local_addr).await?;
 
         Ok(UdpSocket {
             socket,
@@ -527,7 +529,7 @@ impl UdpSocket {
         })
     }
 
-    fn is_ipv4(&self) -> Result<bool> {
+    fn is_ipv4(&self) -> io::Result<bool> {
         if let Some(&is_ipv4) = self.is_ipv4.get() {
             return Ok(is_ipv4);
         }
@@ -537,39 +539,31 @@ impl UdpSocket {
         Ok(is_ipv4)
     }
 
-    pub async fn bind_to(&self, local_addr: SocketAddr) -> Result<()> {
-        self.socket
-            .bind(local_addr)
-            .await
-            .attach_with(|| format!("Bind to udp:://{local_addr}"))
+    pub async fn bind_to(&self, local_addr: SocketAddr) -> io::Result<()> {
+        self.socket.bind_blocking(local_addr)
     }
 
-    pub async fn bind(local_addr: SocketAddr) -> Result<Self> {
+    pub async fn bind(local_addr: SocketAddr) -> io::Result<Self> {
         let socket = Self::unbound(local_addr).await?;
 
-        socket
-            .bind_to(local_addr)
-            .await
-            .attach_with(|| format!("Bind UDP socket {local_addr}"))?;
+        socket.bind_to(local_addr).await?;
 
         Ok(socket)
     }
 
-    pub async fn connect(&self, remote_addr: SocketAddr) -> Result<()> {
-        Op::connect(self.fd(), remote_addr)
-            .await
-            .attach_with(|| format!("Connect to udp:://{remote_addr}"))?
+    pub async fn connect(&self, remote_addr: SocketAddr) -> io::Result<()> {
+        self.socket.connect(remote_addr).await
     }
 
-    pub fn local_addr(&self) -> Result<SocketAddr> {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 
-    pub fn peer_addr(&self) -> Result<SocketAddr> {
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.socket.peer_addr()
     }
 
-    pub async fn send<B>(&self, buffer: B) -> Result<(Result<usize>, B)>
+    pub async fn send<B>(&self, buffer: B) -> io::Result<(io::Result<usize>, B)>
     where
         B: BufferView + Unpin,
     {
@@ -581,7 +575,7 @@ impl UdpSocket {
     /// The returned length can exceed the writable length of `buffer`. In that
     /// case only `buffer.init()` bytes were written and the rest of the datagram
     /// was discarded. The caller must check the length before slicing the buffer.
-    pub async fn recv<B>(&self, buffer: B) -> Result<(Result<usize>, B)>
+    pub async fn recv<B>(&self, buffer: B) -> io::Result<(io::Result<usize>, B)>
     where
         B: BufferViewMut + Unpin,
     {
@@ -593,7 +587,7 @@ impl UdpSocket {
         msg: MsgHdr<T>,
         flags: u32,
         ioprio: u16,
-    ) -> Result<(Result<usize>, MsgHdr<T>)> {
+    ) -> io::Result<(io::Result<usize>, MsgHdr<T>)> {
         Op::send_msg(self.fd(), msg, flags, ioprio).await
     }
 
@@ -641,6 +635,7 @@ impl From<StdUdpSocket> for UdpSocket {
 #[cfg(test)]
 #[cfg(not(loom))]
 mod tests {
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::num::{NonZeroU16, NonZeroU32};
     use std::time::{Duration, Instant};
@@ -679,22 +674,22 @@ mod tests {
 
         let request = b"request".to_vec();
         let request_len = request.len();
-        let (sent, request) = client.send(request).await?;
-        assert_eq!(sent?, request_len);
+        let (sent, request) = client.send(request).await.map_err(Error::from)?;
+        assert_eq!(sent.map_err(Error::from)?, request_len);
         assert_eq!(request, b"request");
 
-        let (received, request_buffer) = server.recv(vec![0; 64]).await?;
-        let received = received?;
+        let (received, request_buffer) = server.recv(vec![0; 64]).await.map_err(Error::from)?;
+        let received = received.map_err(Error::from)?;
         assert_eq!(&request_buffer[..received], b"request");
 
         let response = b"response".to_vec();
         let response_len = response.len();
-        let (sent, response) = server.send(response).await?;
-        assert_eq!(sent?, response_len);
+        let (sent, response) = server.send(response).await.map_err(Error::from)?;
+        assert_eq!(sent.map_err(Error::from)?, response_len);
         assert_eq!(response, b"response");
 
-        let (received, response_buffer) = client.recv(vec![0; 64]).await?;
-        let received = received?;
+        let (received, response_buffer) = client.recv(vec![0; 64]).await.map_err(Error::from)?;
+        let received = received.map_err(Error::from)?;
         assert_eq!(&response_buffer[..received], b"response");
 
         Ok(())
@@ -704,18 +699,18 @@ mod tests {
     async fn empty_datagram_is_not_end_of_stream() -> Result<()> {
         let (client, server) = UdpSocket::duplex().await?;
 
-        let (sent, payload) = client.send(Vec::<u8>::new()).await?;
-        assert_eq!(sent?, 0);
+        let (sent, payload) = client.send(Vec::<u8>::new()).await.map_err(Error::from)?;
+        assert_eq!(sent.map_err(Error::from)?, 0);
         assert!(payload.is_empty());
 
-        let (received, buffer) = server.recv(vec![0; 1]).await?;
-        assert_eq!(received?, 0);
+        let (received, buffer) = server.recv(vec![0; 1]).await.map_err(Error::from)?;
+        assert_eq!(received.map_err(Error::from)?, 0);
         assert_eq!(buffer.len(), 1);
 
-        let (sent, _) = client.send(b"next".to_vec()).await?;
-        assert_eq!(sent?, 4);
-        let (received, buffer) = server.recv(vec![0; 4]).await?;
-        let received = received?;
+        let (sent, _) = client.send(b"next".to_vec()).await.map_err(Error::from)?;
+        assert_eq!(sent.map_err(Error::from)?, 4);
+        let (received, buffer) = server.recv(vec![0; 4]).await.map_err(Error::from)?;
+        let received = received.map_err(Error::from)?;
         assert_eq!(&buffer[..received], b"next");
 
         Ok(())
@@ -725,19 +720,22 @@ mod tests {
     async fn simple_recv_reports_original_length_and_discards_tail() -> Result<()> {
         let (client, server) = UdpSocket::duplex().await?;
 
-        let (sent, _) = client.send(b"too large".to_vec()).await?;
-        assert_eq!(sent?, 9);
+        let (sent, _) = client
+            .send(b"too large".to_vec())
+            .await
+            .map_err(Error::from)?;
+        assert_eq!(sent.map_err(Error::from)?, 9);
 
-        let (received, buffer) = server.recv(vec![0; 3]).await?;
-        let received = received?;
+        let (received, buffer) = server.recv(vec![0; 3]).await.map_err(Error::from)?;
+        let received = received.map_err(Error::from)?;
         assert_eq!(received, 9);
         assert!(received > buffer.len());
         assert_eq!(&buffer, b"too");
 
-        let (sent, _) = client.send(b"ok".to_vec()).await?;
-        assert_eq!(sent?, 2);
-        let (received, buffer) = server.recv(vec![0; 8]).await?;
-        let received = received?;
+        let (sent, _) = client.send(b"ok".to_vec()).await.map_err(Error::from)?;
+        assert_eq!(sent.map_err(Error::from)?, 2);
+        let (received, buffer) = server.recv(vec![0; 8]).await.map_err(Error::from)?;
+        let received = received.map_err(Error::from)?;
         assert_eq!(&buffer[..received], b"ok");
 
         Ok(())
@@ -770,9 +768,26 @@ mod tests {
         assert_eq!(transmit.segment_size(), Some(inactive_segment_size));
         assert_eq!(transmit.send_at(), None);
 
-        let (received, buffer) = server.recv(vec![0; 64]).await?;
-        assert_eq!(&buffer[..received?], b"metadata");
+        let (received, buffer) = server.recv(vec![0; 64]).await.map_err(Error::from)?;
+        assert_eq!(&buffer[..received.map_err(Error::from)?], b"metadata");
 
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn send_datagram_returns_send_errno_and_payload() -> Result<()> {
+        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+        let transmit = Transmit::connected(b"payload".to_vec());
+
+        let (result, transmit) = socket.send_datagram(transmit).await?;
+
+        assert_eq!(
+            result
+                .expect_err("an unconnected socket needs a destination")
+                .raw_os_error(),
+            Some(libc::EDESTADDRREQ)
+        );
+        assert_eq!(transmit.into_payload(), b"payload");
         Ok(())
     }
 
@@ -785,10 +800,7 @@ mod tests {
         let (result, transmit) = client.send_datagram(transmit).await?;
         let error = result.expect_err("IPv6 destination must be rejected by an IPv4 socket");
 
-        assert!(matches!(
-            error.current_context(),
-            Error::AddressFamilyNotSupported
-        ));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(transmit.destination(), Some(destination));
         assert_eq!(transmit.into_payload(), b"payload");
 
@@ -797,10 +809,7 @@ mod tests {
         let (result, transmit) = client.send_datagram(transmit).await?;
         let error = result.expect_err("IPv6 source must be rejected by an IPv4 socket");
 
-        assert!(matches!(
-            error.current_context(),
-            Error::AddressFamilyNotSupported
-        ));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(transmit.into_payload(), b"source");
 
         Ok(())
@@ -825,8 +834,8 @@ mod tests {
             let (sent, _) = sender.send_datagram(transmit).await?;
             assert_eq!(sent?, 6);
             assert_eq!(sender.is_ipv4.get(), Some(&is_ipv4));
-            let (received, buffer) = receiver.recv(vec![0; 16]).await?;
-            assert_eq!(&buffer[..received?], b"cached");
+            let (received, buffer) = receiver.recv(vec![0; 16]).await.map_err(Error::from)?;
+            assert_eq!(&buffer[..received.map_err(Error::from)?], b"cached");
         }
         assert_eq!(sender.clone().is_ipv4.get(), Some(&is_ipv4));
         Ok(())
@@ -843,8 +852,8 @@ mod tests {
         assert!(Instant::now() >= send_at);
         assert_eq!(transmit.send_at(), Some(send_at));
 
-        let (received, buffer) = server.recv(vec![0; 16]).await?;
-        let received = received?;
+        let (received, buffer) = server.recv(vec![0; 16]).await.map_err(Error::from)?;
+        let received = received.map_err(Error::from)?;
         assert_eq!(&buffer[..received], b"later");
 
         Ok(())
@@ -862,8 +871,8 @@ mod tests {
         assert_eq!(transmit.segment_size(), Some(segment_size));
 
         for expected in [b"aaaa".as_slice(), b"bbbb".as_slice(), b"cc".as_slice()] {
-            let (received, buffer) = server.recv(vec![0; 16]).await?;
-            assert_eq!(&buffer[..received?], expected);
+            let (received, buffer) = server.recv(vec![0; 16]).await.map_err(Error::from)?;
+            assert_eq!(&buffer[..received.map_err(Error::from)?], expected);
         }
 
         Ok(())
@@ -878,7 +887,7 @@ mod tests {
             .await
             .expect_err("second bind to the same address must fail");
 
-        assert!(matches!(error.current_context(), Error::Io(_)));
+        assert_eq!(error.raw_os_error(), Some(libc::EADDRINUSE));
         Ok(())
     }
 

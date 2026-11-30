@@ -1,13 +1,12 @@
 use std::ffi::CString;
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::squeue::Entry as Sqe;
 use io_uring::types::{self, Fd};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct Statx {
     dirfd: Fd,
@@ -18,7 +17,7 @@ pub struct Statx {
 }
 
 impl Operation for Statx {
-    type Output = Result<()>;
+    type Output = io::Result<()>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::Statx::new(self.dirfd, self.pathname.as_ptr(), self.statxbuf)
@@ -29,11 +28,11 @@ impl Operation for Statx {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        result.map_err(Error::from).attach("Statx")?;
+        result?;
         Ok(())
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }
@@ -45,10 +44,9 @@ impl Op<Statx> {
         statxbuf: *mut types::statx,
         flags: i32,
         mask: u32,
-    ) -> Result<Self> {
+    ) -> io::Result<Self> {
         let cpath = CString::new(pathname)
-            .change_context(Error::CString)
-            .attach("Pathname")?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
         Ok(Op::submit(Statx {
             dirfd: Fd(dirfd.as_raw_fd()),

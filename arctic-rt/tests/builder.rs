@@ -2,6 +2,7 @@ use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::time::Duration;
 
+use arctic_rt::buffer::FixedBufferError;
 use arctic_rt::time::{TimeWheelConfig, TimeoutBackendConfig, Timer};
 use arctic_rt::{Builder, Error, acquire_fixed_buffer};
 use test_case::test_case;
@@ -12,7 +13,7 @@ fn fixed_buffers_are_disabled_by_default() {
     runtime
         .block_on(async {
             let error = acquire_fixed_buffer().expect_err("fixed buffers are disabled");
-            assert!(matches!(error.current_context(), Error::Buffer));
+            assert!(matches!(error, Error::FixedBuffersDisabled));
         })
         .expect("block_on");
 }
@@ -51,7 +52,18 @@ fn invalid_fixed_pool_returns_buffer_error(count: usize, size: usize) {
         .build()
         .err()
         .expect("invalid pool must fail");
-    assert!(matches!(error.current_context(), Error::Buffer));
+    let Error::FixedBuffers(error) = error else {
+        panic!("expected a fixed-buffer configuration error, got {error}");
+    };
+    let expected = match (count, size) {
+        (0, _) => FixedBufferError::BufferCountIsZero,
+        (_, 0) => FixedBufferError::BufferSizeIsZero,
+        _ => FixedBufferError::BufferSizeTooLarge,
+    };
+    assert_eq!(
+        std::mem::discriminant(&error),
+        std::mem::discriminant(&expected)
+    );
 }
 
 #[test_case(TimeoutBackendConfig::IoUring; "io_uring")]

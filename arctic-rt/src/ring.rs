@@ -19,10 +19,10 @@
 
 use core::fmt;
 use std::cell::RefCell;
+use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
-use error_stack::ResultExt;
 use io_uring::IoUring;
 use io_uring::types::{IOU_PBUF_RING_INC, SubmitArgs, Timespec};
 use io_uring::{cqueue::Entry as Cqe, squeue::Entry as Sqe};
@@ -96,9 +96,7 @@ impl SharedRing {
             Err(err) if err.raw_os_error() == Some(libc::EBUSY) => Ok(true),
             Err(err) if err.raw_os_error() == Some(libc::ETIME) => Ok(false),
             Err(err) if err.raw_os_error() == Some(libc::EINTR) => Ok(false),
-            Err(err) => Err(err)
-                .change_context(Error::Internal)
-                .attach("Wait event"),
+            Err(err) => Err(Error::WaitIoUring(err)),
         }
     }
 
@@ -112,20 +110,14 @@ impl SharedRing {
         let ring = self.0.borrow();
         let iovecs = buffers.iovecs();
 
-        unsafe { ring.submitter().register_buffers(iovecs) }
-            .change_context(Error::Buffer)
-            .attach("Register buffer")
+        unsafe { ring.submitter().register_buffers(iovecs) }.map_err(Error::RegisterFixedBuffers)
     }
 
-    pub(crate) fn unregister_buffers_ring(&self, bgid: u16) -> Result<()> {
-        let ring = self.0.borrow();
-        ring.submitter()
-            .unregister_buf_ring(bgid)
-            .change_context(Error::Buffer)
-            .attach("unregister provided buffers")
+    pub(crate) fn unregister_buffers_ring(&self, bgid: u16) -> io::Result<()> {
+        self.0.borrow().submitter().unregister_buf_ring(bgid)
     }
 
-    pub(crate) fn register_buffer_ring(&self, buf_ring: &BufferRing) -> Result<()> {
+    pub(crate) fn register_buffer_ring(&self, buf_ring: &BufferRing) -> io::Result<()> {
         let ring = self.0.borrow();
         let mut flags = 0_u32;
 
@@ -147,17 +139,13 @@ impl SharedRing {
                 flags as u16,
             )
         }
-        .change_context(Error::Buffer)
-        .attach("Register provided buffer")?;
-
-        Ok(())
     }
 
-    pub(crate) fn submit(&self, sqe: Sqe) -> Result<()> {
+    pub(crate) fn submit(&self, sqe: Sqe) -> io::Result<()> {
         let mut ring = self.0.borrow_mut();
 
         while let Err(_err) = unsafe { ring.submission().push(&sqe) } {
-            ring.submit().map_err(Error::from).attach("Submit")?;
+            ring.submit()?;
         }
 
         Ok(())

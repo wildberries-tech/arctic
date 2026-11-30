@@ -1,11 +1,10 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct Splice {
     fd_in: SharedFd,
@@ -17,7 +16,7 @@ pub struct Splice {
 }
 
 impl Operation for Splice {
-    type Output = Result<usize>;
+    type Output = io::Result<usize>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::Splice::new(
@@ -33,10 +32,10 @@ impl Operation for Splice {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        result.map_err(Error::from).attach("Splice")
+        result
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }

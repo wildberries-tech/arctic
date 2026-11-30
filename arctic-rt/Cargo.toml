@@ -12,7 +12,6 @@ repository = { workspace = true }
 [dependencies]
 bytes = "1.12.1"
 crossbeam-deque = "0.8.8"
-error-stack = { version = "0.8.0", default-features = false, features = ["std"] }
 event-listener = "5.4.2"
 event-listener-strategy = "0.5.4"
 futures = "0.3.34"
@@ -33,12 +32,18 @@ arctic-macros = { workspace = true }
 benchmarking = "0.4.15"
 criterion = { version = "0.8.2", features = ["async", "async_tokio"] }
 test-case = "3.4.0"
-test-log = { version = "0.2.21", default-features = false, features = ["trace"] }
+test-log = { version = "0.2.21", default-features = false, features = [
+    "trace",
+] }
 testresult = "0.4.2"
 tokio = { version = "1.54.1", default-features = false, features = ["full"] }
 
 [target.'cfg(not(loom))'.dev-dependencies]
-compio = { version = "=0.19.2", default-features = false, features = ["runtime", "io-uring", "net"] }
+compio = { version = "=0.19.2", default-features = false, features = [
+    "runtime",
+    "io-uring",
+    "net",
+] }
 
 [target.'cfg(all(loom))'.dependencies]
 event-listener = { version = "5.4.2", features = ["loom"] }

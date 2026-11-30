@@ -1,13 +1,12 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::buffer::BufferView;
 use crate::io::SharedFd;
 use crate::io::msg::MsgHdr;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct SendMsg<T> {
     fd: SharedFd,
@@ -17,7 +16,7 @@ pub struct SendMsg<T> {
 }
 
 impl<T: BufferView + Unpin> Operation for SendMsg<T> {
-    type Output = (Result<usize>, MsgHdr<T>);
+    type Output = (io::Result<usize>, MsgHdr<T>);
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::SendMsg::new(types::Fd(self.fd.as_raw_fd()), self.msg.as_ref())
@@ -28,10 +27,10 @@ impl<T: BufferView + Unpin> Operation for SendMsg<T> {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        (result.map_err(Error::from).attach("SendMsg"), self.msg)
+        (result, self.msg)
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         (Err(e), self.msg)
     }
 }

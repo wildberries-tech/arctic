@@ -23,6 +23,7 @@
 //! ordinary registration when capability probing reports no support.
 use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
+use std::io;
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
@@ -30,21 +31,20 @@ use std::slice;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use bytes::Buf;
-use error_stack::ResultExt;
 use io_uring::types::BufRingEntry;
+use rustix::io::Errno;
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
 use slab::Slab;
 
 use crate::buffer::{IOBuffer, IOBufferMut, SplitBuffer, as_mut_slice, as_slice};
 use crate::ring::SharedRing;
-use crate::{Error, Result};
 
 pub(crate) const DEFAULT_MIN_AVAILABLE_BUFFERS: u16 = 128;
 const MAX_RINGS: u16 = u16::MAX;
 const MAX_BUFFERS_PER_RING: u16 = 32768;
 const MAX_CAPACITY_EXPONENT: usize = 64;
 
-fn allocate(size: usize) -> Result<NonNull<u8>> {
+fn allocate(size: usize) -> Result<NonNull<u8>, Errno> {
     let ptr = unsafe {
         mmap_anonymous(
             ptr::null_mut(),
@@ -52,9 +52,7 @@ fn allocate(size: usize) -> Result<NonNull<u8>> {
             ProtFlags::READ | ProtFlags::WRITE,
             MapFlags::PRIVATE,
         )
-    }
-    .change_context(Error::Internal)
-    .attach("MMap anonymous")?;
+    }?;
 
     // SAFETY: ptr is a valid pointer
     Ok(unsafe { NonNull::new_unchecked(ptr.cast()) })
@@ -118,22 +116,10 @@ impl BufferRing {
         buffer_size: usize,
         incremental: bool,
         min_available: u16,
-    ) -> Result<Self> {
+    ) -> Result<Self, Error> {
         let entries = MAX_BUFFERS_PER_RING;
         let size = entries as usize * size_of::<io_uring::types::BufRingEntry>();
-
-        let ptr = unsafe {
-            mmap_anonymous(
-                ptr::null_mut(),
-                size,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::PRIVATE,
-            )
-        }
-        .change_context(Error::Internal)
-        .attach("MMap anonymous")?;
-
-        let ptr = unsafe { NonNull::new_unchecked(ptr.cast()) };
+        let ptr = allocate(size).map_err(Error::MapRing)?.cast();
 
         let this = Self {
             gid,
@@ -152,7 +138,9 @@ impl BufferRing {
 
         // Register the descriptor mapping after initializing its tail.
         // If registration fails, the ring will be dropped and its memory unmapped.
-        uring.register_buffer_ring(&this)?;
+        uring
+            .register_buffer_ring(&this)
+            .map_err(Error::RegisterRing)?;
 
         Ok(this)
     }
@@ -180,7 +168,7 @@ impl BufferRing {
         self.entries as usize > self.buffers.borrow().len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn allocated_buffers(&self) -> usize {
         self.buffers.borrow().len()
     }
@@ -299,13 +287,13 @@ impl BufferRing {
         }
     }
 
-    pub(crate) fn allocate(&self) -> Result<u16> {
+    pub(crate) fn allocate(&self) -> Result<u16, Error> {
         let mut buffers = self.buffers.borrow_mut();
         if buffers.len() >= self.entries as usize {
-            return Err(Error::Buffer).attach("No vacant slots to allocate buffer");
+            return Err(Error::NoVacantSlots);
         }
 
-        let address = allocate(self.buffer_size as _)?;
+        let address = allocate(self.buffer_size).map_err(Error::MapBuffer)?;
 
         let entry = buffers.vacant_entry();
         let key = entry.key();
@@ -378,9 +366,9 @@ impl ProvidedBufferPool {
         &mut self,
         buffer_size: usize,
         incremental: bool,
-    ) -> Result<SharedBufferRing> {
+    ) -> Result<SharedBufferRing, Error> {
         let Some(gid) = self.free_gid.pop() else {
-            return Err(Error::Buffer).attach("No free group IDs available");
+            return Err(Error::NoFreeGroupIds);
         };
 
         trace!(
@@ -400,7 +388,7 @@ impl ProvidedBufferPool {
             Err(err) => {
                 // Return the group ID to the pool when registration fails.
                 self.free_gid.push(gid);
-                return Err(err).attach("Failed to register buffer ring");
+                return Err(err);
             }
         };
 
@@ -646,4 +634,18 @@ impl SplitBuffer for ProvidedBuffer {
             ring: self.ring.clone(),
         }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Failed to map provided buffer ring: {0}")]
+    MapRing(#[source] Errno),
+    #[error("Failed to allocate provided buffer: {0}")]
+    MapBuffer(#[source] Errno),
+    #[error("Failed to register provided buffer ring: {0}")]
+    RegisterRing(#[source] io::Error),
+    #[error("No vacant slots to allocate a provided buffer")]
+    NoVacantSlots,
+    #[error("No free provided buffer group IDs")]
+    NoFreeGroupIds,
 }

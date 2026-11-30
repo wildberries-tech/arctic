@@ -13,9 +13,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Err("usage: tick [positive-period-ms] [count]".into());
     }
 
-    arctic_rt::block_on(tick(Duration::from_millis(period_ms), count))
-        .map_err(|error| error.into_error())?
-        .map_err(|error| error.into_error())?;
+    arctic_rt::block_on(tick(Duration::from_millis(period_ms), count))??;
     Ok(())
 }
 

@@ -1,14 +1,13 @@
 use std::ffi::CString;
+use std::io;
 
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::squeue::Entry as Sqe;
 use io_uring::types::Fd;
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct LinkAt {
     old_dfd: Fd,
@@ -19,7 +18,7 @@ pub struct LinkAt {
 }
 
 impl Operation for LinkAt {
-    type Output = Result<()>;
+    type Output = io::Result<()>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::LinkAt::new(
@@ -34,11 +33,10 @@ impl Operation for LinkAt {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        let _ = result.map_err(Error::from).attach("LinkAt")?;
-        Ok(())
+        result.map(|_| ())
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }
@@ -50,16 +48,14 @@ impl Op<LinkAt> {
         new_dir: &SharedFd,
         new_path: &str,
         flags: i32,
-    ) -> Result<Self> {
+    ) -> io::Result<Self> {
         Ok(Op::submit(LinkAt {
             old_dfd: Fd(old_dir.as_raw_fd()),
             old_path: CString::new(old_path)
-                .change_context(Error::CString)
-                .attach("Old path")?,
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
             new_dfd: Fd(new_dir.as_raw_fd()),
             new_path: CString::new(new_path)
-                .change_context(Error::CString)
-                .attach("New path")?,
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
             flags,
         }))
     }

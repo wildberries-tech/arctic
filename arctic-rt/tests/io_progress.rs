@@ -119,7 +119,7 @@ fn io_progress(mode: Mode, busy: bool) {
                 } else {
                     send.send(()).unwrap();
                 }
-                let (result, buffer) = recv.await.unwrap();
+                let (result, buffer) = recv.await.expect("recv submitted");
                 assert_eq!(result.unwrap(), 1);
                 assert_eq!(buffer, [sequence]);
                 assert!(!stop.get(), "I/O must finish before the spinner stops");

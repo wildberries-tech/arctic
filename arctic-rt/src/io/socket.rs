@@ -2,13 +2,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 
-use error_stack::{IntoReport, ResultExt};
 use socket2::{SockAddr, SockAddrStorage};
 
 use crate::io::traits::SocketDevice;
 use crate::io::{SharedFd, traits::Device};
 use crate::op::Op;
-use crate::{Error, Result};
 
 #[derive(Clone, Debug)]
 pub struct Socket {
@@ -16,7 +14,7 @@ pub struct Socket {
 }
 
 impl Socket {
-    pub async fn build_tcp(addr: SocketAddr) -> Result<Self> {
+    pub async fn build_tcp(addr: SocketAddr) -> io::Result<Self> {
         let socket = Self::build(addr, libc::SOCK_STREAM, 0).await?;
 
         socket
@@ -26,7 +24,7 @@ impl Socket {
         Ok(socket)
     }
 
-    pub async fn build_udp(addr: SocketAddr) -> Result<Self> {
+    pub async fn build_udp(addr: SocketAddr) -> io::Result<Self> {
         Self::build(addr, libc::SOCK_DGRAM, 0).await
     }
 
@@ -34,14 +32,15 @@ impl Socket {
         addr: SocketAddr,
         socket_type: libc::c_int,
         protocol: libc::c_int,
-    ) -> Result<Self> {
+    ) -> io::Result<Self> {
         let socket_type = socket_type | libc::SOCK_CLOEXEC;
         let domain = domain(&addr);
         let fd = Op::socket(domain, socket_type, protocol).await??;
         Ok(Self { fd })
     }
 
-    pub async fn bind(&self, addr: SocketAddr) -> Result<()> {
+    /// Bind the socket with a synchronous system call.
+    pub fn bind_blocking(&self, addr: SocketAddr) -> io::Result<()> {
         let addr = socket2::SockAddr::from(addr);
         let code = unsafe {
             libc::bind(
@@ -52,7 +51,7 @@ impl Socket {
         };
 
         if code != 0 {
-            return Err(Error::from(io::Error::last_os_error())).attach("Bind");
+            return Err(io::Error::last_os_error());
         }
 
         Ok(())
@@ -64,7 +63,7 @@ impl Socket {
         name: libc::c_int,
         value: libc::c_int,
         _flags: libc::c_int,
-    ) -> Result<()> {
+    ) -> io::Result<()> {
         let value_ptr = (&value) as *const libc::c_int as *const libc::c_void;
         let value_size = size_of::<libc::c_int>() as libc::socklen_t;
 
@@ -72,25 +71,25 @@ impl Socket {
             unsafe { libc::setsockopt(self.fd.as_raw_fd(), level, name, value_ptr, value_size) };
 
         if code != 0 {
-            return Err(Error::from(io::Error::last_os_error())).attach("Setsockopt");
+            return Err(io::Error::last_os_error());
         }
 
         Ok(())
     }
 
-    pub async fn listen(&self, backlog_len: libc::c_int) -> Result<()> {
+    pub async fn listen(&self, backlog_len: libc::c_int) -> io::Result<()> {
         let code = unsafe { libc::listen(self.fd.as_raw_fd(), backlog_len) };
         if code != 0 {
-            return Err(Error::from(io::Error::last_os_error())).attach("Listen");
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
-    pub async fn connect(&self, addr: SocketAddr) -> Result<()> {
-        Op::connect(&self.fd, addr).await?
+    pub async fn connect(&self, addr: SocketAddr) -> io::Result<()> {
+        Op::connect(&self.fd, addr).await.flatten()
     }
 
-    pub fn peer_addr(&self) -> Result<SocketAddr> {
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         let fd = self.fd.as_raw_fd();
         let mut storage = SockAddrStorage::zeroed();
         let mut len = storage.size_of();
@@ -100,17 +99,18 @@ impl Socket {
         };
 
         if ret != 0 {
-            return Err(Error::from(io::Error::last_os_error())).attach("Getpeername");
+            return Err(io::Error::last_os_error());
         }
 
         let addr = unsafe { SockAddr::new(storage, len) };
 
-        addr.as_socket()
-            .ok_or_else(|| Error::AddressFamilyNotSupported.into_report())
+        addr.as_socket().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Address family not supported")
+        })
     }
 
-    pub async fn accept(&self) -> Result<(Socket, Option<SocketAddr>)> {
-        Op::accept(&self.fd).await?
+    pub async fn accept(&self) -> io::Result<(Socket, Option<SocketAddr>)> {
+        Op::accept(&self.fd).await.flatten()
     }
 
     pub fn shutdown(&self) {
@@ -156,7 +156,7 @@ impl SocketDevice for Socket {
         self
     }
 
-    fn local_addr(&self) -> Result<SocketAddr> {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
         let fd = self.fd.as_raw_fd();
         let mut storage = SockAddrStorage::zeroed();
         let mut len = storage.size_of();
@@ -166,13 +166,14 @@ impl SocketDevice for Socket {
         };
 
         if ret != 0 {
-            return Err(Error::from(io::Error::last_os_error())).attach("Getsockname");
+            return Err(io::Error::last_os_error());
         }
 
         let addr = unsafe { SockAddr::new(storage, len) };
 
-        addr.as_socket()
-            .ok_or_else(|| Error::AddressFamilyNotSupported.into_report())
+        addr.as_socket().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Address family not supported")
+        })
     }
 }
 

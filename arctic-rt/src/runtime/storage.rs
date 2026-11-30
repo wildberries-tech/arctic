@@ -1,4 +1,3 @@
-use error_stack::ResultExt;
 use slab::Slab;
 
 use crate::op::CqeEntry;
@@ -53,8 +52,7 @@ impl<'a> SlabList<'a> {
             let item = self
                 .slab
                 .get_mut(old)
-                .ok_or(Error::Internal)
-                .attach("Invalid index")?;
+                .ok_or(Error::InvalidCompletionIndex(old))?;
             item.next = index;
         }
 

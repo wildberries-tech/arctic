@@ -1,8 +1,8 @@
-use error_stack::{Report, ResultExt};
+use std::io;
+
 use io_uring::squeue::Entry as Sqe;
 
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct RemoveBuffers {
     nbufs: u16,
@@ -10,7 +10,7 @@ pub struct RemoveBuffers {
 }
 
 impl Operation for RemoveBuffers {
-    type Output = Result<()>;
+    type Output = io::Result<()>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::RemoveBuffers::new(self.nbufs, self.bgid).build()
@@ -18,11 +18,11 @@ impl Operation for RemoveBuffers {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        result.map_err(Error::from).attach("RemoveBuffers")?;
+        result?;
         Ok(())
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }

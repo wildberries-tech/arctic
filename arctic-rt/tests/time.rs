@@ -1,10 +1,20 @@
 use std::time::{Duration, Instant};
 
 use arctic_rt::Runtime;
+use arctic_rt::io_uring::types::TimeoutFlags;
+use arctic_rt::op::Op;
 use arctic_rt::time::{TimeWheelConfig, TimeoutBackendConfig, TimeoutExt, Timer};
 use futures::FutureExt;
 use test_case::test_case;
 use testresult::TestResult;
+
+#[arctic_macros::test]
+async fn op_timeout_completes_on_expiry() -> TestResult<()> {
+    for flags in [TimeoutFlags::empty(), TimeoutFlags::ETIME_SUCCESS] {
+        Op::timeout(Duration::from_millis(1).into(), 0, flags).await??;
+    }
+    Ok(())
+}
 
 #[arctic_macros::test]
 async fn one_sleep() -> TestResult<()> {
@@ -59,7 +69,9 @@ fn timer_completes_while_runtime_is_idle(backend: TimeoutBackendConfig) {
             .timeout_backend(backend)
             .build()
             .and_then(|runtime| {
-                runtime.block_on(async { Timer::after(Duration::from_millis(20))?.await })?
+                runtime
+                    .block_on(async { Timer::after(Duration::from_millis(20))?.await })?
+                    .map_err(arctic_rt::Error::from)
             });
         let _ = tx.send(result);
     });

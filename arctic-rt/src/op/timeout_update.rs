@@ -1,8 +1,8 @@
-use error_stack::{Report, ResultExt};
+use std::io;
+
 use io_uring::{squeue::Entry as Sqe, types, types::TimeoutFlags};
 
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub(crate) struct TimeoutUpdate {
     user_data: u64,
@@ -11,7 +11,7 @@ pub(crate) struct TimeoutUpdate {
 }
 
 impl Operation for TimeoutUpdate {
-    type Output = Result<()>;
+    type Output = io::Result<()>;
     fn sqe(&mut self) -> Sqe {
         // TODO: Keep ts at a stable address across moves of this operation.
         io_uring::opcode::TimeoutUpdate::new(self.user_data, &self.ts as *const _)
@@ -21,11 +21,11 @@ impl Operation for TimeoutUpdate {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        result.map_err(Error::from).attach("TimeoutUpdate")?;
+        result?;
         Ok(())
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }

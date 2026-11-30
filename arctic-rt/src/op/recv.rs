@@ -1,6 +1,6 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::opcode;
 use io_uring::squeue::{Entry as Sqe, Flags};
 use io_uring::types::Fd;
@@ -8,7 +8,6 @@ use io_uring::types::Fd;
 use crate::buffer::{BufferViewMut, ProvidedBuffer, SharedBufferRing};
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct Recv<T: BufferViewMut> {
     fd: SharedFd,
@@ -17,7 +16,7 @@ pub struct Recv<T: BufferViewMut> {
 }
 
 impl<T: BufferViewMut + Unpin> Operation for Recv<T> {
-    type Output = (Result<usize>, T);
+    type Output = (io::Result<usize>, T);
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::Recv::new(
@@ -31,10 +30,10 @@ impl<T: BufferViewMut + Unpin> Operation for Recv<T> {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        (result.map_err(Error::from).attach("Recv"), self.buf)
+        (result, self.buf)
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         (Err(e), self.buf)
     }
 }
@@ -55,7 +54,7 @@ pub struct RecvProvided {
 }
 
 impl Operation for RecvProvided {
-    type Output = Result<(usize, Option<ProvidedBuffer>)>;
+    type Output = io::Result<(usize, Option<ProvidedBuffer>)>;
 
     fn sqe(&mut self) -> Sqe {
         opcode::Recv::new(Fd(self.fd.as_raw_fd()), std::ptr::null_mut(), 0)
@@ -70,11 +69,11 @@ impl Operation for RecvProvided {
         match result {
             // A zero-byte completion may have no selected buffer.
             Ok(recv) => Ok((recv, buffer)),
-            Err(err) => Err(Error::from(err)).attach("Recv provided"),
+            Err(err) => Err(err),
         }
     }
 
-    fn error(self, err: Report<Error>) -> Self::Output {
+    fn error(self, err: io::Error) -> Self::Output {
         Err(err)
     }
 }

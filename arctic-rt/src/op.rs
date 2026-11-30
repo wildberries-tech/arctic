@@ -6,13 +6,16 @@
 //!
 //! # Single and multishot operations
 //!
-//! `Op<T, Single>` yields one `Result<T::Output>`. It passes CQEs with `MORE` to
+//! `Op<T, Single>` yields one `io::Result<T::Output>`. It passes CQEs with `MORE` to
 //! `Operation::intermediate` and the final CQE to `Operation::complete`. One future
 //! result can therefore require several CQEs, as with zero-copy notifications.
 //!
-//! `Op<T, MultiShot>` yields `Result<T::Output>` items through
+//! `Op<T, MultiShot>` yields `io::Result<T::Output>` items through
 //! `StreamOperation::on_cqe`. A final CQE ends the stream after any last item.
-//! Both polling implementations translate `ECANCELED` into `Error::Cancelled`.
+//! CQE errors, including `ECANCELED`, remain standard I/O errors.
+//! The outer result reports errors in the runtime state used to poll the operation.
+//! Submission failures are handled by `Operation::error` and stored as the operation's
+//! output, so a buffer-owning operation can return its buffer even if submission fails.
 //!
 //! # Buffers and ownership
 //!
@@ -149,16 +152,15 @@ use std::pin::Pin;
 use std::rc::Weak;
 use std::task::{Context, Poll, Waker};
 
-use error_stack::{IntoReport, Report, ResultExt};
 use futures::Stream;
 use io_uring::cqueue::{self, Entry as Cqe};
 use io_uring::squeue::Entry as Sqe;
 use slab::Slab;
 use tracing::error;
 
+use crate::Runtime;
 use crate::buffer::{ProvidedBuffer, SharedBufferRing};
 use crate::runtime::storage::{SlabList, SlabListIndex};
-use crate::{Error, Result, Runtime};
 
 /// Permit explicit or drop-triggered asynchronous cancellation.
 const CANCELABLE: u8 = 1;
@@ -277,7 +279,7 @@ pub trait Operation: Unpin + Sized + 'static {
     }
 
     /// Produce an output when runtime lookup or submission fails.
-    fn error(self, err: Report<Error>) -> Self::Output;
+    fn error(self, err: io::Error) -> Self::Output;
 }
 
 /// Completion behavior for a multishot operation.
@@ -310,7 +312,7 @@ pub struct MultiShot;
 /// the submitted SQE produces one completion or multiple completions.
 ///
 /// `cancel` is a nonblocking request. It does not drain completions. Missing
-/// runtime storage or slab entries are reported as `Error::Internal`.
+/// runtime storage or slab entries end the operation with an I/O error.
 #[derive(Debug)]
 pub struct Op<T: Operation, S = Single> {
     inner: Option<T>,
@@ -338,11 +340,15 @@ impl<T: Operation, S> Op<T, S> {
     pub fn submit(mut inner: T) -> Self {
         let sqe = inner.sqe();
 
-        match Runtime::with_current(|rt| {
+        let submission = Runtime::with_current(|rt| {
             rt.submit(sqe)
                 .map(|index| (index, rt.submitted_weak(), rt.completed_weak()))
-        }) {
-            Ok(Ok((index, submitted, completed))) => Self {
+        })
+        .map_err(io::Error::other)
+        .flatten();
+
+        match submission {
+            Ok((index, submitted, completed)) => Self {
                 inner: Some(inner),
                 state: OpState::Pending {
                     index,
@@ -352,7 +358,7 @@ impl<T: Operation, S> Op<T, S> {
                 flags: CANCELABLE,
                 _marker: PhantomData,
             },
-            Ok(Err(err)) | Err(err) => {
+            Err(err) => {
                 let output = inner.error(err);
 
                 Self {
@@ -377,8 +383,12 @@ impl<T: Operation, S> Op<T, S> {
     fn submit_and_forget(mut inner: T) -> Self {
         let sqe = inner.sqe();
 
-        match Runtime::with_current(|rt| rt.submit_and_forget(sqe)) {
-            Ok(Ok(())) => Self {
+        let submission = Runtime::with_current(|rt| rt.submit_and_forget(sqe))
+            .map_err(io::Error::other)
+            .flatten();
+
+        match submission {
+            Ok(()) => Self {
                 inner: None,
                 state: OpState::Completed(Some(inner.complete(CqeResult {
                     result: Ok(0),
@@ -389,7 +399,7 @@ impl<T: Operation, S> Op<T, S> {
                 flags: 0,
                 _marker: PhantomData,
             },
-            Ok(Err(err)) | Err(err) => {
+            Err(err) => {
                 let output = inner.error(err);
 
                 Self {
@@ -408,11 +418,15 @@ impl<T: Operation, S> Op<T, S> {
     fn submit_with_provided(mut inner: T, ring: SharedBufferRing) -> Self {
         let sqe = inner.sqe();
 
-        match Runtime::with_current(|rt| {
+        let submission = Runtime::with_current(|rt| {
             rt.submit_with_provided(sqe, ring)
                 .map(|index| (index, rt.submitted_weak(), rt.completed_weak()))
-        }) {
-            Ok(Ok((index, submitted, completed))) => Self {
+        })
+        .map_err(io::Error::other)
+        .flatten();
+
+        match submission {
+            Ok((index, submitted, completed)) => Self {
                 inner: Some(inner),
                 state: OpState::Pending {
                     index,
@@ -422,7 +436,7 @@ impl<T: Operation, S> Op<T, S> {
                 flags: CANCELABLE,
                 _marker: PhantomData,
             },
-            Ok(Err(err)) | Err(err) => {
+            Err(err) => {
                 let output = inner.error(err);
 
                 Self {
@@ -433,6 +447,11 @@ impl<T: Operation, S> Op<T, S> {
                 }
             }
         }
+    }
+
+    fn fail(&mut self, error: io::Error) -> io::Result<T::Output> {
+        self.state = OpState::Completed(None);
+        Err(error)
     }
 
     /// Add internal cancellation flags to this operation.
@@ -446,13 +465,12 @@ impl<T: Operation, S> Op<T, S> {
 ///
 /// Store the current waker when the queue is empty. Intermediate CQEs go to `Operation::intermediate`.
 /// A final CQE removes the runtime slot and calls `Operation::complete`.
-/// Cancellation yields `Error::Cancelled`.
-/// Missing runtime storage, missing slots and polling after consumption yield `Error::Internal`.
+/// A final cancellation is handled by `Operation::complete` like any other CQE.
 impl<T: Operation + Unpin> Future for Op<T, Single>
 where
     T::Output: Unpin,
 {
-    type Output = Result<T::Output>;
+    type Output = io::Result<T::Output>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -464,13 +482,17 @@ where
                     completed,
                 } => {
                     let Some(submitted) = submitted.upgrade() else {
-                        return Poll::Ready(Err(Error::Internal).attach("Storage poisoned"));
+                        return Poll::Ready(
+                            this.fail(io::Error::other("Operation storage is gone")),
+                        );
                     };
 
                     let mut sub = submitted.borrow_mut();
 
                     let Some(entry) = sub.get_mut(*index) else {
-                        return Poll::Ready(Err(Error::Internal).attach("Entry missing"));
+                        return Poll::Ready(
+                            this.fail(io::Error::other("Operation entry is missing")),
+                        );
                     };
 
                     if entry.cqe.is_empty() {
@@ -481,7 +503,9 @@ where
                         return Poll::Pending;
                     } else {
                         let Some(completed) = completed.upgrade() else {
-                            return Poll::Ready(Err(Error::Internal).attach("Storage poisoned"));
+                            return Poll::Ready(
+                                this.fail(io::Error::other("Completion storage is gone")),
+                            );
                         };
 
                         let mut comp = completed.borrow_mut();
@@ -490,26 +514,11 @@ where
                         while let Some(cqe_entry) = slab_list.pop() {
                             let Some(mut inner) = this.inner.take() else {
                                 return Poll::Ready(
-                                    Err(Error::Internal).attach("Inner present at poll"),
+                                    this.fail(io::Error::other("Operation state is missing")),
                                 );
                             };
 
                             let more = io_uring::cqueue::more(cqe_entry.cqe.flags);
-
-                            // Handle cancellation before the operation-specific callback, since
-                            // T::Output need not expose an I/O error in a common representation.
-                            if let Err(err) = &cqe_entry.cqe.result
-                                && matches!(err.raw_os_error(), Some(libc::ECANCELED))
-                            {
-                                if !more {
-                                    // The final CQE completes this operation.
-                                    sub.remove(*index);
-                                }
-                                // Mark the output consumed so cancellation terminates polling.
-                                this.state = OpState::Completed(None);
-                                // Report cancellation through the outer operation result.
-                                return Poll::Ready(Err(Error::Cancelled.into_report()));
-                            }
 
                             if !more {
                                 sub.remove(*index);
@@ -525,7 +534,11 @@ where
                 }
                 OpState::Completed(out) => match out.take() {
                     Some(result) => return Poll::Ready(Ok(result)),
-                    None => return Poll::Ready(Err(Error::Internal).attach("Poll after complete")),
+                    None => {
+                        return Poll::Ready(Err(io::Error::other(
+                            "Operation polled after completion",
+                        )));
+                    }
                 },
             }
         }
@@ -535,13 +548,13 @@ where
 /// Turn queued CQEs into stream items through `StreamOperation::on_cqe`.
 ///
 /// A final CQE removes the pending slot and ends the stream after any last item.
-/// Cancellation yields one `Error::Cancelled` item. An empty queue stores the
+/// Cancellation is passed to `on_cqe`. An empty queue stores the
 /// current waker and returns `Poll::Pending`.
 impl<T: StreamOperation> Stream for Op<T, MultiShot>
 where
     T::Output: Unpin,
 {
-    type Item = Result<T::Output>;
+    type Item = io::Result<T::Output>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -553,12 +566,16 @@ where
                     completed,
                 } => {
                     let Some(s) = submitted.upgrade() else {
-                        return Poll::Ready(Some(Err(Error::Internal).attach("Storage poisoned")));
+                        return Poll::Ready(Some(
+                            this.fail(io::Error::other("Operation storage is gone")),
+                        ));
                     };
 
                     let mut submitted = s.borrow_mut();
                     let Some(entry) = submitted.get_mut(*index) else {
-                        return Poll::Ready(Some(Err(Error::Internal).attach("Entry missing")));
+                        return Poll::Ready(Some(
+                            this.fail(io::Error::other("Operation entry is missing")),
+                        ));
                     };
 
                     if entry.cqe.is_empty() {
@@ -574,7 +591,7 @@ where
                     } else {
                         let Some(completed) = completed.upgrade() else {
                             return Poll::Ready(Some(
-                                Err(Error::Internal).attach("Storage poisoned"),
+                                this.fail(io::Error::other("Completion storage is gone")),
                             ));
                         };
 
@@ -583,27 +600,12 @@ where
 
                         let Some(inner) = this.inner.as_mut() else {
                             return Poll::Ready(Some(
-                                Err(Error::Internal).attach("Inner present at poll"),
+                                this.fail(io::Error::other("Operation state is missing")),
                             ));
                         };
 
                         while let Some(cqe_entry) = slab_list.pop() {
                             let more = io_uring::cqueue::more(cqe_entry.cqe.flags);
-
-                            // Handle cancellation before the operation-specific callback, since
-                            // T::Output need not expose an I/O error in a common representation.
-                            if let Err(err) = &cqe_entry.cqe.result
-                                && matches!(err.raw_os_error(), Some(libc::ECANCELED))
-                            {
-                                if !more {
-                                    // The final CQE completes this operation.
-                                    submitted.remove(*index);
-                                }
-                                // Mark the output consumed so cancellation terminates polling.
-                                this.state = OpState::Completed(None);
-                                // Report cancellation through the outer operation result.
-                                return Poll::Ready(Some(Err(Error::Cancelled.into_report())));
-                            }
 
                             if let Some(item) = inner.on_cqe(cqe_entry.cqe) {
                                 if !more {

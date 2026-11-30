@@ -1,11 +1,10 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub(crate) struct RecvZc {
     fd: SharedFd,
@@ -15,7 +14,7 @@ pub(crate) struct RecvZc {
 }
 
 impl Operation for RecvZc {
-    type Output = Result<(usize, u32)>; // bytes, CQE flags
+    type Output = io::Result<(usize, u32)>; // bytes, CQE flags
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::RecvZc::new(types::Fd(self.fd.as_raw_fd()), self.len)
@@ -26,11 +25,11 @@ impl Operation for RecvZc {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, flags) = c.into_parts();
-        let len = result.map_err(Error::from).attach("RecvZc")?;
+        let len = result?;
         Ok((len, flags))
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }

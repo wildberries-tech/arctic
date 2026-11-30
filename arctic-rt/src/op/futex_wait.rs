@@ -1,8 +1,8 @@
-use error_stack::{Report, ResultExt};
+use std::io;
+
 use io_uring::squeue::Entry as Sqe;
 
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub(crate) struct FutexWait {
     futex: *const u32,
@@ -15,7 +15,7 @@ unsafe impl Send for FutexWait {}
 unsafe impl Sync for FutexWait {}
 
 impl Operation for FutexWait {
-    type Output = Result<usize>;
+    type Output = io::Result<usize>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::FutexWait::new(self.futex, self.val, self.mask, self.futex_flags).build()
@@ -23,10 +23,10 @@ impl Operation for FutexWait {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        result.map_err(Error::from).attach("FutexWait")
+        result
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }

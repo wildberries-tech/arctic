@@ -1,10 +1,9 @@
 use std::ffi::CString;
+use std::io;
 
-use error_stack::{Report, ResultExt};
 use io_uring::squeue::Entry as Sqe;
 
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct GetXattr {
     name: *const libc::c_char,
@@ -17,7 +16,7 @@ unsafe impl Send for GetXattr {}
 unsafe impl Sync for GetXattr {}
 
 impl Operation for GetXattr {
-    type Output = Result<usize>;
+    type Output = io::Result<usize>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::GetXattr::new(self.name, self.value, self.path.as_ptr(), self.size)
@@ -26,10 +25,10 @@ impl Operation for GetXattr {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        result.map_err(Error::from).attach("GetXattr")
+        result
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }
@@ -40,10 +39,9 @@ impl Op<GetXattr> {
         name: *const libc::c_char,
         value: *mut libc::c_void,
         size: u32,
-    ) -> Result<Self> {
+    ) -> io::Result<Self> {
         let c_path = CString::new(path)
-            .change_context(Error::CString)
-            .attach("Path")?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
         Ok(Op::submit(GetXattr {
             name,

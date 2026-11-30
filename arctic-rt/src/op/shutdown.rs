@@ -1,11 +1,10 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub struct Shutdown {
     fd: SharedFd,
@@ -13,7 +12,7 @@ pub struct Shutdown {
 }
 
 impl Operation for Shutdown {
-    type Output = Result<()>;
+    type Output = io::Result<()>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::Shutdown::new(types::Fd(self.fd.as_raw_fd()), self.how).build()
@@ -21,11 +20,10 @@ impl Operation for Shutdown {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        result.map_err(Error::from).attach("Shutdown")?;
-        Ok(())
+        result.map(|_| ())
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }

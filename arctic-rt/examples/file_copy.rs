@@ -2,12 +2,12 @@
 
 use std::io;
 
+use arctic_rt::Result;
 use arctic_rt::buffer::SliceTrait;
 use arctic_rt::io::File;
 use arctic_rt::io::traits::Device;
 use arctic_rt::io_uring::types::FsyncFlags;
 use arctic_rt::op::Op;
-use arctic_rt::{Error, Result};
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -21,9 +21,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Err("usage: file_copy <source> <new-destination>".into());
     }
 
-    let copied = arctic_rt::block_on(copy(&source, &destination))
-        .map_err(|error| error.into_error())?
-        .map_err(|error| error.into_error())?;
+    let copied = arctic_rt::block_on(copy(&source, &destination))??;
     println!("Copied {copied} bytes");
     Ok(())
 }
@@ -53,11 +51,9 @@ async fn copy(source: &str, destination: &str) -> Result<u64> {
             let (result, returned) = Op::write(destination.fd(), remaining, write_offset).await?;
             let written = result?;
             if written == 0 {
-                return Err(Error::from(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "file write returned zero",
-                ))
-                .into());
+                return Err(
+                    io::Error::new(io::ErrorKind::WriteZero, "file write returned zero").into(),
+                );
             }
             write_offset += written as u64;
             remaining = returned.slice(written..)?;

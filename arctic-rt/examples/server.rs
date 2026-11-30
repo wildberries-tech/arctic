@@ -3,11 +3,11 @@
 use std::io;
 use std::net::SocketAddr;
 
+use arctic_rt::Result;
 use arctic_rt::buffer::SliceTrait;
 use arctic_rt::io::traits::Device;
 use arctic_rt::io::{SharedFd, TcpListener, TcpStream};
 use arctic_rt::op::Op;
-use arctic_rt::{Error, Result};
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -19,9 +19,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Err("usage: server [address:port]".into());
     }
 
-    arctic_rt::block_on(serve(address))
-        .map_err(|error| error.into_error())?
-        .map_err(|error| error.into_error())?;
+    arctic_rt::block_on(serve(address))??;
     Ok(())
 }
 
@@ -60,11 +58,7 @@ async fn send_all(fd: &SharedFd, buffer: Vec<u8>, len: usize) -> Result<Vec<u8>>
         let (result, returned) = Op::send(fd, remaining, libc::MSG_NOSIGNAL).await?;
         let sent = result?;
         if sent == 0 {
-            return Err(Error::from(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "TCP send returned zero",
-            ))
-            .into());
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "TCP send returned zero").into());
         }
         remaining = returned.slice(sent..)?;
     }

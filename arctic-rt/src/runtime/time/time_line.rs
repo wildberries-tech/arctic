@@ -1,10 +1,7 @@
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
-use error_stack::ResultExt;
-
-use crate::time::TimerId;
-use crate::{Error, Result};
+use crate::time::{TimerError, TimerId};
 
 use super::time_slot::Slot;
 
@@ -25,15 +22,9 @@ impl TimeLine {
         window: Duration,
         slot_duration: Duration,
         subslots: usize,
-    ) -> Result<TimeLine> {
+    ) -> Result<TimeLine, TimerError> {
         if slot_duration > window {
-            return Err(Error::Time).attach_with(|| {
-                format!(
-                    "Slot duration = {}us must be < window = {}us",
-                    slot_duration.as_micros(),
-                    window.as_micros()
-                )
-            });
+            return Err(TimerError::SlotDurationExceedsWindow);
         }
 
         let len = (window.as_micros() / slot_duration.as_micros()) as usize * subslots;
@@ -53,15 +44,15 @@ impl TimeLine {
         calc_index(when, self.base, self.slot_duration, self.subslots)
     }
 
-    pub(super) fn insert_slot(&mut self, slot: Slot, waker: Waker) -> Result<bool> {
+    pub(super) fn insert_slot(&mut self, slot: Slot, waker: Waker) -> Result<bool, TimerError> {
         let when = slot.when();
 
         if when < self.base {
-            return Err(Error::Time).attach("Time line has not started");
+            return Err(TimerError::BeforeTimeLine);
         }
 
         if when - self.base > self.window {
-            return Err(Error::Time).attach("Time line is over");
+            return Err(TimerError::AfterTimeLine);
         }
 
         let index = self.calc_index(slot.when());
@@ -93,7 +84,12 @@ impl TimeLine {
         Ok(true)
     }
 
-    pub(super) fn insert(&mut self, id: TimerId, when: Instant, waker: &Waker) -> Result<bool> {
+    pub(super) fn insert(
+        &mut self,
+        id: TimerId,
+        when: Instant,
+        waker: &Waker,
+    ) -> Result<bool, TimerError> {
         // For the same ID in this deadline bucket, update the existing entry.
         // This lookup does not search other buckets when the deadline changes.
         if when >= self.base && when - self.base <= self.window {
@@ -297,9 +293,9 @@ mod tests {
         check(3, 4, true);
     }
 
-    #[test_case(true, 1, "Time line has not started"; "1ms before start")]
-    #[test_case(false, 101, "Time line is over"; "1ms after end")]
-    fn time_line_insert_error(is_negative: bool, ms: u64, ctx: &str) {
+    #[test_case(true, 1, TimerError::BeforeTimeLine; "1ms before start")]
+    #[test_case(false, 101, TimerError::AfterTimeLine; "1ms after end")]
+    fn time_line_insert_error(is_negative: bool, ms: u64, expected: TimerError) {
         let now = Instant::now();
 
         let mut timeline = TimeLine::new(
@@ -322,7 +318,9 @@ mod tests {
             .insert(TimerId::next(), when, dummy_waker)
             .expect_err("insert timer");
 
-        let has_error = err.frames().any(|f| f.downcast_ref::<&str>() == Some(&ctx));
-        assert!(has_error, "Missing error");
+        assert_eq!(
+            std::mem::discriminant(&err),
+            std::mem::discriminant(&expected)
+        );
     }
 }

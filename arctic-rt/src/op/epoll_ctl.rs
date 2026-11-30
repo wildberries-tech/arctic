@@ -1,11 +1,10 @@
+use std::io;
 use std::os::fd::AsRawFd;
 
-use error_stack::{Report, ResultExt};
 use io_uring::{squeue::Entry as Sqe, types};
 
 use crate::io::SharedFd;
 use crate::op::{CqeResult, Op, Operation};
-use crate::{Error, Result};
 
 pub(crate) struct EpollCtl {
     epfd: SharedFd,
@@ -15,7 +14,7 @@ pub(crate) struct EpollCtl {
 }
 
 impl Operation for EpollCtl {
-    type Output = Result<()>;
+    type Output = io::Result<()>;
 
     fn sqe(&mut self) -> Sqe {
         // TODO: Keep ev at a stable address across moves until the kernel consumes it.
@@ -30,11 +29,10 @@ impl Operation for EpollCtl {
 
     fn complete(self, c: CqeResult) -> Self::Output {
         let (result, _) = c.into_parts();
-        let _ = result.map_err(Error::from).attach("EpollCtl")?;
-        Ok(())
+        result.map(|_| ())
     }
 
-    fn error(self, e: Report<Error>) -> Self::Output {
+    fn error(self, e: io::Error) -> Self::Output {
         Err(e)
     }
 }

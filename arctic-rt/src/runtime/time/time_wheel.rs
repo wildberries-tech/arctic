@@ -1,11 +1,8 @@
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
-use error_stack::ResultExt;
-
-use crate::Result;
 use crate::time::time_line::TimeLine;
-use crate::time::{BtreeMapTimers, Error, TimerBackend};
+use crate::time::{BtreeMapTimers, TimerBackend, TimerError};
 
 #[derive(Debug)]
 pub struct TimeWheel {
@@ -22,12 +19,12 @@ impl TimeWheel {
         subslots: usize,
         time_lines: u32,
         start_offset: Option<Duration>,
-    ) -> Result<TimeWheel> {
+    ) -> Result<TimeWheel, TimerError> {
         let start_lines = start + start_offset.unwrap_or_default();
 
         let time_lines = (0..time_lines)
             .map(|i| TimeLine::new(start_lines + window * i, window, slot_duration, subslots))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(TimeWheel {
             last_check: start,
@@ -66,7 +63,7 @@ impl TimeWheel {
 }
 
 impl TimerBackend for TimeWheel {
-    fn wake_ready(&mut self, now: Instant) -> Result<()> {
+    fn wake_ready(&mut self, now: Instant) -> Result<(), TimerError> {
         self.time_lines
             .iter_mut()
             .filter(|line| line.can_shoot(now))
@@ -79,15 +76,9 @@ impl TimerBackend for TimeWheel {
                 let (a, b) = self.time_lines.split_at_mut(i);
                 debug_assert!(!a.is_empty() && !b.is_empty());
 
-                let last_a = a
-                    .last_mut()
-                    .ok_or(Error::Time)
-                    .attach("Missing last for A")?;
+                let last_a = a.last_mut().ok_or(TimerError::MissingTimeLine(i - 1))?;
 
-                let first_b = b
-                    .first_mut()
-                    .ok_or(Error::Time)
-                    .attach("Missing first for B")?;
+                let first_b = b.first_mut().ok_or(TimerError::MissingTimeLine(i))?;
 
                 TimeWheel::update_from_other(last_a, first_b);
             }
@@ -116,9 +107,14 @@ impl TimerBackend for TimeWheel {
         next_line.into_iter().chain(self.rest.next_check()).min()
     }
 
-    fn update_timer(&mut self, id: super::TimerId, when: Instant, waker: &Waker) -> Result<()> {
+    fn update_timer(
+        &mut self,
+        id: super::TimerId,
+        when: Instant,
+        waker: &Waker,
+    ) -> Result<(), TimerError> {
         if when < self.last_check {
-            return Err(Error::Time).attach("Time is in the past");
+            return Err(TimerError::DeadlineInPast);
         }
 
         if let Some(first_line) = self.time_lines.first()
@@ -128,10 +124,10 @@ impl TimerBackend for TimeWheel {
         }
 
         if let Some(line) = self.time_lines.iter_mut().find(|line| line.in_range(when)) {
-            match line.insert(id, when, waker) {
-                Ok(true) => Ok(()),
-                Ok(false) => self.rest.update_timer(id, when, waker),
-                Err(err) => Err(err).change_context(Error::Time).attach("Insert timer"),
+            if line.insert(id, when, waker)? {
+                Ok(())
+            } else {
+                self.rest.update_timer(id, when, waker)
             }
         } else {
             self.rest.update_timer(id, when, waker)
