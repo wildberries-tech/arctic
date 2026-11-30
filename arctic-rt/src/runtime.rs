@@ -28,7 +28,7 @@ use crate::buffer::{
     DEFAULT_MIN_AVAILABLE_BUFFERS, FixedBuffer, FixedBufferError, FixedBuffersPool,
     ProvidedBufferPool, SharedBufferRing,
 };
-use crate::op::{CqeEntry, CqeResult, Op, OpEntry};
+use crate::op::{CqeEntry, CqeResult, OpEntry};
 use crate::runtime::eventfd::WAKEUP_TOKEN;
 use crate::runtime::scheduler::{Scheduler, seq};
 use crate::runtime::storage::SlabList;
@@ -426,13 +426,27 @@ impl Runtime {
             tref.shutdown();
         }
 
-        // Request cancellation and drain all pending operation slots.
+        // Task shutdown drops task-owned Ops, whose Drop reclaims slots with a
+        // buffered final CQE. Ops held by the caller can outlive the runtime, so
+        // reclaim their completed slots here before waiting for pending operations.
         let mut submitted = self.submitted.borrow_mut();
-        for (ud, op) in submitted.iter() {
-            if op.leak.is_none() {
-                // This slot does not already retain an abandoned operation.
-                Op::async_cancel(ud as u64);
-            }
+        {
+            let mut completed = self.completed.borrow_mut();
+            submitted.retain(|_, op| {
+                let mut cqes = SlabList::new(&mut op.cqe, &mut completed);
+                if cqes.last_mut().is_some_and(|last| !last.cqe.has_more()) {
+                    cqes.clear();
+                    return false;
+                }
+
+                true
+            });
+        }
+
+        // Retained operation resources do not imply that cancellation was submitted.
+        for (ud, _) in submitted.iter() {
+            let sqe = io_uring::opcode::AsyncCancel::new(ud as u64).build();
+            self.submit_and_forget(sqe)?;
         }
 
         while !submitted.is_empty() {
@@ -713,9 +727,9 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         let old = self.old.take();
-        CURRENT.with(|rt| {
-            *rt.borrow_mut() = old; // Restore the previously installed runtime.
-        });
+        // The last runtime handle may re-enter CURRENT during shutdown.
+        let current = CURRENT.with(|rt| rt.replace(old));
+        drop(current);
     }
 }
 

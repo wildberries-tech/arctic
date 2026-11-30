@@ -1,5 +1,5 @@
 use crossbeam_deque::{Injector, Steal, Worker};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,6 +8,9 @@ use crate::{runtime::eventfd::EventFd, task::TaskRef};
 const FLAG_PARKED: u64 = 1 << 0;
 const FLAG_DEAD: u64 = 1 << 1;
 const FLAG_WAKE_PENDING: u64 = 1 << 2;
+// TODO: Decide whether to reject block_on during shutdown or allow root wakeups.
+// DEAD currently suppresses even the initial wake, so block_on from a task
+// destructor can hang.
 const FLAG_BLOCK_ON_WOKEN: u64 = 1 << 3;
 
 const SEQ_SHIFT: u32 = 32;
@@ -30,6 +33,9 @@ pub(crate) struct Scheduler {
 
     /// Owner-thread FIFO. Retains its allocation when drained.
     local_queue: RefCell<VecDeque<TaskRef>>,
+
+    /// The owner thread has stopped polling and scheduling tasks.
+    local_closed: Cell<bool>,
 
     /// Lazily allocated staging buffer for the injector's bounded batch transfer.
     /// It is drained into local_queue before a task is polled.
@@ -54,6 +60,7 @@ impl Scheduler {
             state: AtomicU64::new(0),
             global_queue: Injector::new(),
             local_queue: RefCell::new(VecDeque::with_capacity(64)),
+            local_closed: Cell::new(false),
             remote_batch: OnceCell::new(),
             wake_batch: 61,
         })
@@ -65,6 +72,7 @@ impl Scheduler {
             state: AtomicU64::new(0),
             global_queue: Injector::new(),
             local_queue: RefCell::new(VecDeque::with_capacity(64)),
+            local_closed: Cell::new(false),
             remote_batch: OnceCell::new(),
             wake_batch,
         })
@@ -88,9 +96,13 @@ impl Scheduler {
         self.local_queue.borrow().is_empty() && self.global_queue.is_empty()
     }
 
-    fn notify_with_flags(&self, flags: u64) {
+    fn notify_with_flags(&self, flags: u64) -> bool {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
+            if cur & FLAG_DEAD != 0 {
+                return false;
+            }
+
             let mut next = cur.wrapping_add(SEQ_ONE) | flags;
 
             // Coalesce eventfd writes while a parked wakeup is already pending.
@@ -107,7 +119,7 @@ impl Scheduler {
                     if should_notify {
                         self.eventfd.notify();
                     }
-                    break;
+                    return true;
                 }
                 Err(actual) => cur = actual,
             }
@@ -116,23 +128,17 @@ impl Scheduler {
 
     /// Schedule the task on its owning runtime.
     pub(crate) fn enqueue(&self, task: &TaskRef) {
-        // Reject the request if the DEAD flag is already observed. An enqueue
-        // that passed this check can still race with the start of shutdown.
-        if self.is_dead() {
-            return;
-        }
-
-        // TODO(metric): Increment queued tasks and record enqueue time, including remote wakes.
-        let task = task.clone();
-
         if crate::utils::current_thread_id() == task.thread {
-            // Owner-thread wakeups can use the local queue directly.
-            self.local_queue.borrow_mut().push_back(task);
+            if !self.local_closed.get() {
+                self.local_queue.borrow_mut().push_back(task.clone());
+            }
         } else {
-            self.global_queue.push(task);
+            self.global_queue.push(task.clone());
 
-            // Publish a new wake generation and wake the runtime if it is parked.
-            self.notify_with_flags(0);
+            // If shutdown won the race after this push, drain the late entries here.
+            if !self.notify_with_flags(0) {
+                self.clear_global_queue();
+            }
         }
     }
 
@@ -145,11 +151,16 @@ impl Scheduler {
     }
 
     pub(crate) fn notify_block_on(&self) {
+        // TODO: hot-path in local thread
         self.notify_with_flags(FLAG_BLOCK_ON_WOKEN);
     }
 
     /// Poll queued tasks. Must be called only on the owning runtime thread.
     pub(crate) fn poll(&self) {
+        if self.local_closed.get() {
+            return;
+        }
+
         let mut remaining = self.wake_batch;
         while let Some(mut task) = self.take_wake_batch() {
             // TODO(metric): Decrement queued tasks and record this task's queue-wait time.
@@ -192,15 +203,29 @@ impl Scheduler {
         }
     }
 
+    #[inline]
     pub(super) fn state(&self) -> u64 {
         self.state.load(Ordering::Acquire)
     }
 
+    /// Close and drain the run queues on the owner thread.
     pub(super) fn dead(&self) {
-        self.state.fetch_or(FLAG_DEAD, Ordering::Release);
+        self.local_closed.set(true);
+        // Acquire the pushes whose notification CAS won before DEAD.
+        self.state.fetch_or(FLAG_DEAD, Ordering::AcqRel);
+        drop(self.local_queue.take());
+        self.clear_global_queue();
     }
 
-    fn is_dead(&self) -> bool {
-        self.state.load(Ordering::Acquire) & FLAG_DEAD != 0
+    fn clear_global_queue(&self) {
+        // A live task is retained by the incomplete-task list. Releasing the
+        // queue reference on a remote thread follows the same rules as a waker.
+        loop {
+            match self.global_queue.steal() {
+                Steal::Success(task) => drop(task),
+                Steal::Empty => return,
+                Steal::Retry => continue,
+            }
+        }
     }
 }

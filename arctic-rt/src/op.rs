@@ -210,6 +210,11 @@ impl CqeResult {
         (self.result, self.flags)
     }
 
+    #[inline]
+    pub(crate) fn has_more(&self) -> bool {
+        cqueue::more(self.flags)
+    }
+
     /// Attach the buffer view acquired by the runtime for this completion.
     pub(crate) fn set_buffer(&mut self, buffer: Option<ProvidedBuffer>) {
         self.buffer = buffer;
@@ -518,7 +523,7 @@ where
                                 );
                             };
 
-                            let more = io_uring::cqueue::more(cqe_entry.cqe.flags);
+                            let more = cqe_entry.cqe.has_more();
 
                             if !more {
                                 sub.remove(*index);
@@ -605,7 +610,7 @@ where
                         };
 
                         while let Some(cqe_entry) = slab_list.pop() {
-                            if !cqueue::more(cqe_entry.cqe.flags) {
+                            if !cqe_entry.cqe.has_more() {
                                 // Clear the slot even if the final callback panics.
                                 submitted.remove(*index);
                                 this.state = OpState::Completed(None);
@@ -683,7 +688,7 @@ impl<T: Operation, S> Drop for Op<T, S> {
                     if let Some(last) = list.last_mut() {
                         // MORE on the last queued CQE means the runtime must retain the resources
                         // until it receives the final completion.
-                        can_leak = io_uring::cqueue::more(last.cqe.flags);
+                        can_leak = last.cqe.has_more();
                         entry.leak = self.inner.take().map(|op| Box::new(op) as _);
                     } else if list.is_empty() {
                         // No queued final CQE is available, so retain the operation.

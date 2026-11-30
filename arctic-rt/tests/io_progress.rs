@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arctic_rt::{Builder, IoUringOptions, io::SharedFd, op::Op};
+use arctic_rt::{Builder, IoUringOptions, Runtime, io::SharedFd, op::Op};
 use test_case::test_case;
 
 #[derive(Clone, Copy, Debug)]
@@ -132,5 +132,56 @@ fn io_progress(mode: Mode, busy: bool) {
         })
         .unwrap();
         writer.join().unwrap();
+    });
+}
+
+#[test]
+fn shutdown_reclaims_buffered_final_cqe_of_live_op() {
+    isolated(|| {
+        let runtime = Runtime::builder().build().unwrap();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let fd = SharedFd::from(std::os::fd::OwnedFd::from(socket));
+        let ops = runtime
+            .block_on(async {
+                let completed = Op::nop();
+                let pending = Op::recv(&fd, vec![0u8; 1], 0);
+                // Both NOPs complete in order. Await only the second.
+                Op::nop().await.unwrap().unwrap();
+                (completed, pending)
+            })
+            .unwrap();
+
+        // Both handles survive shutdown. The recv still needs cancellation.
+        drop(runtime);
+        drop(ops);
+    });
+}
+
+#[test]
+fn shutdown_when_guard_releases_last_runtime() {
+    isolated(|| {
+        let runtime = Runtime::builder().build().unwrap();
+        let guard = runtime.enter();
+        drop(runtime);
+        drop(guard);
+    });
+}
+
+#[test]
+fn shutdown_cancels_op_dropped_outside_runtime() {
+    isolated(|| {
+        let runtime = Runtime::builder().build().unwrap();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let fd = SharedFd::from(std::os::fd::OwnedFd::from(socket));
+        let recv = runtime
+            .block_on(async {
+                let recv = Op::recv(&fd, vec![0u8; 1], 0);
+                Op::nop().await.unwrap().unwrap();
+                recv
+            })
+            .unwrap();
+
+        drop(recv);
+        drop(runtime);
     });
 }
