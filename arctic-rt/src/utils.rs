@@ -1,15 +1,28 @@
+use std::cell::Cell;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::thread::ThreadId;
 
 thread_local! {
-    static THREAD_ID: ThreadId = std::thread::current().id();
+    static THREAD_ID: Cell<Option<ThreadId>> = const { Cell::new(None) };
 }
 
-/// Return this thread's ID without cloning the thread handle on each access.
+/// Return this thread's ID and cache it before creating a scheduler.
 #[inline]
 pub(crate) fn current_thread_id() -> ThreadId {
-    THREAD_ID.with(|id| *id)
+    THREAD_ID.with(|cached| {
+        cached.get().unwrap_or_else(|| {
+            let id = std::thread::current().id();
+            cached.set(Some(id));
+            id
+        })
+    })
+}
+
+/// Read the cached ID without accessing the thread handle during a wake.
+#[inline]
+pub(crate) fn cached_current_thread_id() -> Option<ThreadId> {
+    THREAD_ID.try_with(Cell::get).ok().flatten()
 }
 
 pub async fn yield_now() {

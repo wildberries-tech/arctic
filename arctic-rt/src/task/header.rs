@@ -5,7 +5,6 @@ use std::cell::{Cell, RefCell};
 use std::fmt::{self, Debug, Formatter};
 use std::ptr::NonNull;
 use std::task::Waker;
-use std::thread::ThreadId;
 
 /// A live join handle exists. Retain its result until consumed or the handle drops.
 /// Stored in the owner-thread-only local state.
@@ -71,8 +70,6 @@ pub(crate) struct Header {
     pub(crate) vtable: &'static RawTaskVTable,
     /// Scheduler that owns this task.
     pub(crate) owner: Arc<Scheduler>,
-    /// Thread that may access local state and poll the future.
-    pub(crate) thread: ThreadId,
     local: LocalState,
     // TODO(metric): Add enqueue time and per-task polling totals to this header.
 }
@@ -100,7 +97,6 @@ impl Header {
             refs: AtomicU32::new(1),
             vtable,
             owner,
-            thread: crate::utils::current_thread_id(),
             local: LocalState::default(),
         }
     }
@@ -281,7 +277,7 @@ impl Debug for Header {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Header");
         debug.field("id", &self.id).field("refs", &self.refs);
-        if self.thread == crate::utils::current_thread_id() {
+        if self.owner.is_owner_thread() {
             let flags = self.flags();
             debug
                 .field("h", &(flags & HANDLE))

@@ -85,6 +85,7 @@ impl<F: Future> RawTask<F> {
         owner: Arc<Scheduler>,
         list: Rc<RefCell<List>>,
     ) -> Result<TaskRef> {
+        debug_assert!(owner.is_owner_thread());
         let cell = Box::new(TaskCell::<F> {
             header: Header::new(next_task_id(), owner, Self::RAW_TASK_VTABLE),
             stage: RefCell::new(Stage::Completed),
@@ -291,7 +292,7 @@ impl<F: Future> RawTask<F> {
     /// The method does not move its destruction back to the owner thread.
     fn destroy(&mut self) {
         let cell = self.cell();
-        if cell.header.thread == crate::utils::current_thread_id() {
+        if cell.header.owner.is_owner_thread() {
             *cell.stage.borrow_mut() = Stage::Completed;
             self.destroy_cell();
         } else {

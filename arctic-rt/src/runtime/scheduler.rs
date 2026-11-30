@@ -2,8 +2,13 @@ use crossbeam_deque::{Injector, Steal, Worker};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::ThreadId;
 
-use crate::{runtime::eventfd::EventFd, task::TaskRef};
+use crate::{
+    runtime::eventfd::EventFd,
+    task::TaskRef,
+    utils::{cached_current_thread_id, current_thread_id},
+};
 
 const FLAG_PARKED: u64 = 1 << 0;
 const FLAG_DEAD: u64 = 1 << 1;
@@ -22,6 +27,9 @@ pub(super) fn seq(x: u64) -> u32 {
 }
 
 pub(crate) struct Scheduler {
+    /// Thread that owns the run queues and task-local state.
+    owner_thread: ThreadId,
+
     /// Eventfd whose registered read wakes a runtime blocked in io_uring_enter.
     pub(super) eventfd: EventFd,
 
@@ -55,19 +63,12 @@ unsafe impl Sync for Scheduler {}
 impl Scheduler {
     #[cfg(test)]
     pub(crate) fn new() -> std::io::Result<Self> {
-        Ok(Self {
-            eventfd: EventFd::new()?,
-            state: AtomicU64::new(0),
-            global_queue: Injector::new(),
-            local_queue: RefCell::new(VecDeque::with_capacity(64)),
-            local_closed: Cell::new(false),
-            remote_batch: OnceCell::new(),
-            wake_batch: 61,
-        })
+        Self::new_with(61)
     }
 
     pub(crate) fn new_with(wake_batch: usize) -> std::io::Result<Self> {
         Ok(Self {
+            owner_thread: current_thread_id(),
             eventfd: EventFd::new()?,
             state: AtomicU64::new(0),
             global_queue: Injector::new(),
@@ -76,6 +77,10 @@ impl Scheduler {
             remote_batch: OnceCell::new(),
             wake_batch,
         })
+    }
+
+    pub(crate) fn is_owner_thread(&self) -> bool {
+        cached_current_thread_id() == Some(self.owner_thread)
     }
 
     pub(super) fn clear_pending_wakeup(&self) {
@@ -128,7 +133,7 @@ impl Scheduler {
 
     /// Schedule the task on its owning runtime.
     pub(crate) fn enqueue(&self, task: &TaskRef) {
-        if crate::utils::current_thread_id() == task.thread {
+        if self.is_owner_thread() {
             if !self.local_closed.get() {
                 self.local_queue.borrow_mut().push_back(task.clone());
             }
@@ -151,8 +156,15 @@ impl Scheduler {
     }
 
     pub(crate) fn notify_block_on(&self) {
-        // TODO: hot-path in local thread
-        self.notify_with_flags(FLAG_BLOCK_ON_WOKEN);
+        // The wait path can invoke a tracing subscriber after setting PARKED.
+        if self.is_owner_thread() && self.state.load(Ordering::Relaxed) & FLAG_PARKED == 0 {
+            if !self.local_closed.get() {
+                // The owner will check this bit before it can park.
+                self.state.fetch_or(FLAG_BLOCK_ON_WOKEN, Ordering::Relaxed);
+            }
+        } else {
+            self.notify_with_flags(FLAG_BLOCK_ON_WOKEN);
+        }
     }
 
     /// Poll queued tasks. Must be called only on the owning runtime thread.
@@ -227,5 +239,59 @@ impl Scheduler {
                 Steal::Retry => continue,
             }
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::{sync::Arc, thread};
+
+    use super::{FLAG_BLOCK_ON_WOKEN, FLAG_WAKE_PENDING, Scheduler, seq};
+    use crate::utils::cached_current_thread_id;
+
+    #[test]
+    fn block_on_wakes_notify_parked_owner() {
+        let scheduler = Arc::new(Scheduler::new().unwrap());
+
+        scheduler.notify_block_on();
+        assert_eq!(scheduler.state(), FLAG_BLOCK_ON_WOKEN);
+        assert!(scheduler.reset_block_on_woken());
+
+        scheduler.park();
+        scheduler.notify_block_on();
+        let state = scheduler.state();
+        assert_eq!(seq(state), 1);
+        assert_ne!(state & FLAG_WAKE_PENDING, 0);
+        assert!(scheduler.reset_block_on_woken());
+        scheduler.clear_pending_wakeup();
+
+        let remote = Arc::clone(&scheduler);
+        thread::spawn(move || remote.notify_block_on())
+            .join()
+            .unwrap();
+        let state = scheduler.state();
+        assert_eq!(seq(state), 2);
+        assert_ne!(state & FLAG_WAKE_PENDING, 0);
+        assert!(scheduler.reset_block_on_woken());
+        scheduler.unpark();
+
+        scheduler.dead();
+        scheduler.notify_block_on();
+        assert!(!scheduler.block_on_woken());
+    }
+
+    #[test]
+    fn remote_wake_does_not_initialize_thread_id() {
+        let scheduler = Scheduler::new().unwrap();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(cached_current_thread_id(), None);
+                scheduler.notify_block_on();
+                assert_eq!(cached_current_thread_id(), None);
+            });
+        });
+
+        assert!(scheduler.reset_block_on_woken());
     }
 }
