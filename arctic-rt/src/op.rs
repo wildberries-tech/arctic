@@ -558,7 +558,7 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        'main: loop {
+        loop {
             match &mut this.state {
                 OpState::Pending {
                     index,
@@ -605,22 +605,15 @@ where
                         };
 
                         while let Some(cqe_entry) = slab_list.pop() {
-                            let more = io_uring::cqueue::more(cqe_entry.cqe.flags);
-
-                            if let Some(item) = inner.on_cqe(cqe_entry.cqe) {
-                                if !more {
-                                    // The final CQE completes this operation.
-                                    submitted.remove(*index);
-                                    this.state = OpState::Completed(Some(item));
-                                    continue 'main;
-                                } else {
-                                    return Poll::Ready(Some(Ok(item)));
-                                }
-                            } else if !more {
-                                // The final CQE produced no item, so end the stream.
+                            if !cqueue::more(cqe_entry.cqe.flags) {
+                                // Clear the slot even if the final callback panics.
                                 submitted.remove(*index);
                                 this.state = OpState::Completed(None);
-                                continue 'main;
+                                return Poll::Ready(inner.on_cqe(cqe_entry.cqe).map(Ok));
+                            }
+
+                            if let Some(item) = inner.on_cqe(cqe_entry.cqe) {
+                                return Poll::Ready(Some(Ok(item)));
                             }
                         }
                     }
@@ -718,5 +711,76 @@ impl<T: Operation, S> Drop for Op<T, S> {
                 Op::async_cancel(*index as u64);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+
+    use super::*;
+
+    struct PanicOnCqe;
+
+    impl Operation for PanicOnCqe {
+        type Output = ();
+
+        fn sqe(&mut self) -> Sqe {
+            unreachable!("the test queues a completion directly")
+        }
+
+        fn complete(self, _: CqeResult) -> Self::Output {
+            unreachable!("multishot uses on_cqe")
+        }
+
+        fn error(self, _: io::Error) -> Self::Output {
+            unreachable!("the test does not submit an operation")
+        }
+    }
+
+    impl StreamOperation for PanicOnCqe {
+        fn on_cqe(&mut self, _: CqeResult) -> Option<Self::Output> {
+            panic!("completion callback panicked");
+        }
+    }
+
+    #[test]
+    fn final_stream_callback_panic_leaves_no_pending_slot() {
+        let submitted = Rc::new(RefCell::new(Slab::new()));
+        let completed = Rc::new(RefCell::new(Slab::new()));
+        let mut entry = OpEntry::default();
+        SlabList::new(&mut entry.cqe, &mut completed.borrow_mut())
+            .insert(CqeEntry {
+                cqe: CqeResult {
+                    result: Ok(0),
+                    flags: 0,
+                    notif: None,
+                    buffer: None,
+                },
+                next: usize::MAX,
+            })
+            .expect("queue final completion");
+        let index = submitted.borrow_mut().insert(entry);
+        let mut op = Op::<_, MultiShot> {
+            inner: Some(PanicOnCqe),
+            state: OpState::Pending {
+                index,
+                submitted: Rc::downgrade(&submitted),
+                completed: Rc::downgrade(&completed),
+            },
+            flags: 0,
+            _marker: PhantomData,
+        };
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let result = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut op).poll_next(&mut cx)));
+
+        assert!(result.is_err());
+        assert!(submitted.borrow().is_empty());
+        assert!(matches!(
+            Pin::new(&mut op).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 }
