@@ -20,18 +20,29 @@
 use core::fmt;
 use std::cell::RefCell;
 use std::io;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use io_uring::IoUring;
+use io_uring::squeue::{Entry as Sqe, Flags};
 use io_uring::types::{IOU_PBUF_RING_INC, SubmitArgs, Timespec};
-use io_uring::{cqueue::Entry as Cqe, squeue::Entry as Sqe};
+use io_uring::{IoUring, cqueue::Entry as Cqe};
 
 use crate::buffer::{BufferRing, FixedBuffersPool};
 use crate::{Error, Result, caps};
 
+pub(crate) const SKIP_SUCCESS_TOKEN: u64 = u64::MAX - 1;
+
 #[derive(Clone)]
 pub(crate) struct SharedRing(Rc<RefCell<IoUring>>);
+
+#[derive(Debug, Default)]
+pub(crate) struct WeakSharedRing(Weak<RefCell<IoUring>>);
+
+impl WeakSharedRing {
+    pub(crate) fn upgrade(&self) -> Option<SharedRing> {
+        self.0.upgrade().map(SharedRing)
+    }
+}
 
 impl fmt::Debug for SharedRing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -42,6 +53,10 @@ impl fmt::Debug for SharedRing {
 impl SharedRing {
     pub(crate) fn new(ring: Rc<RefCell<IoUring>>) -> Self {
         Self(ring)
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakSharedRing {
+        WeakSharedRing(Rc::downgrade(&self.0))
     }
 
     pub(crate) fn wait_event(&self, min_complete: u32, timeout: Option<Duration>) -> Result<bool> {
@@ -149,6 +164,15 @@ impl SharedRing {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn submit_and_forget(&self, sqe: Sqe) -> io::Result<()> {
+        self.submit(sqe.user_data(SKIP_SUCCESS_TOKEN).flags(Flags::SKIP_SUCCESS))
+    }
+
+    pub(crate) fn async_cancel(&self, user_data: u64) -> io::Result<()> {
+        let sqe = io_uring::opcode::AsyncCancel::new(user_data).build();
+        self.submit_and_forget(sqe)
     }
 
     #[inline]

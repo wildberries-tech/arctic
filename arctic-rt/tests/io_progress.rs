@@ -158,6 +158,26 @@ fn shutdown_reclaims_buffered_final_cqe_of_live_op() {
 }
 
 #[test]
+fn explicit_cancel_uses_owner_outside_runtime() {
+    isolated(|| {
+        let runtime = Runtime::builder().build().unwrap();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let fd = SharedFd::from(std::os::fd::OwnedFd::from(socket));
+        let mut recv = runtime
+            .block_on(async {
+                let recv = Op::recv(&fd, vec![0u8; 1], 0);
+                Op::nop().await.unwrap().unwrap();
+                recv
+            })
+            .unwrap();
+
+        recv.cancel();
+        let (result, _) = runtime.block_on(recv).unwrap().unwrap();
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ECANCELED));
+    });
+}
+
+#[test]
 fn shutdown_when_guard_releases_last_runtime() {
     isolated(|| {
         let runtime = Runtime::builder().build().unwrap();

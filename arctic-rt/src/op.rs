@@ -45,7 +45,6 @@ pub mod read_fixed;
 pub mod write;
 pub mod write_fixed;
 
-pub mod async_cancel;
 pub mod bind;
 pub mod close;
 pub mod connect;
@@ -140,10 +139,6 @@ mod send_bundle;
 #[allow(dead_code)]
 mod recv_zc;
 
-// TODO: Use the AsyncCancel2 opcode and implement its cancellation options.
-#[allow(dead_code)]
-mod async_cancel2;
-
 use std::cell::RefCell;
 use std::future::Future;
 use std::io;
@@ -160,6 +155,7 @@ use tracing::error;
 
 use crate::Runtime;
 use crate::buffer::{ProvidedBuffer, SharedBufferRing};
+use crate::ring::WeakSharedRing;
 use crate::runtime::storage::{SlabList, SlabListIndex};
 
 /// Permit explicit or drop-triggered asynchronous cancellation.
@@ -333,6 +329,7 @@ enum OpState<T> {
         index: usize,
         submitted: Weak<RefCell<Slab<OpEntry>>>,
         completed: Weak<RefCell<Slab<CqeEntry>>>,
+        ring: WeakSharedRing,
     },
     Completed(Option<T>),
 }
@@ -346,20 +343,20 @@ impl<T: Operation, S> Op<T, S> {
         let sqe = inner.sqe();
 
         let submission = Runtime::with_current(|rt| {
-            rt.submit(sqe)
-                .map(|index| (index, rt.submitted_weak(), rt.completed_weak()))
+            rt.submit(sqe).map(|index| OpState::Pending {
+                index,
+                submitted: rt.submitted_weak(),
+                completed: rt.completed_weak(),
+                ring: rt.ring_weak(),
+            })
         })
         .map_err(io::Error::other)
         .flatten();
 
         match submission {
-            Ok((index, submitted, completed)) => Self {
+            Ok(state) => Self {
                 inner: Some(inner),
-                state: OpState::Pending {
-                    index,
-                    submitted,
-                    completed,
-                },
+                state,
                 flags: CANCELABLE,
                 _marker: PhantomData,
             },
@@ -376,47 +373,6 @@ impl<T: Operation, S> Op<T, S> {
         }
     }
 
-    /// Queue a fire-and-forget operation with successful CQEs suppressed.
-    ///
-    /// On successful submission, `complete` is called immediately with a synthetic
-    /// `Ok(0)` result. This consumes the operation before kernel completion, so it
-    /// must not release resources that the kernel will still access. Asynchronous
-    /// errors are not returned through this `Op`.
-    ///
-    /// Only use this path for requests that do not need a completion result and do
-    /// not rely on the operation object to retain resources after submission.
-    fn submit_and_forget(mut inner: T) -> Self {
-        let sqe = inner.sqe();
-
-        let submission = Runtime::with_current(|rt| rt.submit_and_forget(sqe))
-            .map_err(io::Error::other)
-            .flatten();
-
-        match submission {
-            Ok(()) => Self {
-                inner: None,
-                state: OpState::Completed(Some(inner.complete(CqeResult {
-                    result: Ok(0),
-                    flags: 0,
-                    notif: None,
-                    buffer: None,
-                }))),
-                flags: 0,
-                _marker: PhantomData,
-            },
-            Err(err) => {
-                let output = inner.error(err);
-
-                Self {
-                    inner: None,
-                    state: OpState::Completed(Some(output)),
-                    flags: 0,
-                    _marker: PhantomData,
-                }
-            }
-        }
-    }
-
     /// Queue an operation and retain its provided-buffer group in runtime storage.
     ///
     /// Otherwise follows the same submission and error handling as `submit`.
@@ -425,19 +381,20 @@ impl<T: Operation, S> Op<T, S> {
 
         let submission = Runtime::with_current(|rt| {
             rt.submit_with_provided(sqe, ring)
-                .map(|index| (index, rt.submitted_weak(), rt.completed_weak()))
+                .map(|index| OpState::Pending {
+                    index,
+                    submitted: rt.submitted_weak(),
+                    completed: rt.completed_weak(),
+                    ring: rt.ring_weak(),
+                })
         })
         .map_err(io::Error::other)
         .flatten();
 
         match submission {
-            Ok((index, submitted, completed)) => Self {
+            Ok(state) => Self {
                 inner: Some(inner),
-                state: OpState::Pending {
-                    index,
-                    submitted,
-                    completed,
-                },
+                state,
                 flags: CANCELABLE,
                 _marker: PhantomData,
             },
@@ -458,12 +415,6 @@ impl<T: Operation, S> Op<T, S> {
         self.state = OpState::Completed(None);
         Err(error)
     }
-
-    /// Add internal cancellation flags to this operation.
-    fn add_flag(mut self, flag: u8) -> Self {
-        self.flags |= flag;
-        self
-    }
 }
 
 /// Poll queued CQEs until a final single-result output is available.
@@ -479,12 +430,13 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        'main: loop {
+        loop {
             match &mut this.state {
                 OpState::Pending {
                     index,
                     submitted,
                     completed,
+                    ..
                 } => {
                     let Some(submitted) = submitted.upgrade() else {
                         return Poll::Ready(
@@ -526,10 +478,11 @@ where
                             let more = cqe_entry.cqe.has_more();
 
                             if !more {
-                                sub.remove(*index);
-                                this.state =
-                                    OpState::Completed(Some(inner.complete(cqe_entry.cqe)));
-                                continue 'main;
+                                // Retire the handle before the final callback can panic.
+                                let index = *index;
+                                this.state = OpState::Completed(None);
+                                sub.remove(index);
+                                return Poll::Ready(Ok(inner.complete(cqe_entry.cqe)));
                             } else {
                                 inner.intermediate(cqe_entry.cqe);
                                 this.inner = Some(inner);
@@ -569,6 +522,7 @@ where
                     index,
                     submitted,
                     completed,
+                    ..
                 } => {
                     let Some(s) = submitted.upgrade() else {
                         return Poll::Ready(Some(
@@ -638,14 +592,22 @@ impl<T: Operation, S> Op<T, S> {
     pub fn cancel(&mut self) {
         if let OpState::Pending {
             index,
-            submitted: _,
-            completed: _,
-        } = &mut self.state
+            submitted,
+            ring,
+            ..
+        } = &self.state
             && self.flags & (CANCELABLE | CANCELING) == CANCELABLE
+            && submitted.upgrade().is_some_and(|submitted| {
+                // A completion callback can already have borrowed the slab.
+                submitted
+                    .try_borrow()
+                    .map_or(true, |slab| slab.contains(*index))
+            })
+            && let Some(ring) = ring.upgrade()
+            && ring.async_cancel(*index as u64).is_ok()
         {
             // TODO(metric): Count explicit cancellation requests by opcode once per operation.
             self.flags |= CANCELING;
-            Op::async_cancel(*index as u64);
         }
     }
 }
@@ -666,6 +628,7 @@ impl<T: Operation, S> Drop for Op<T, S> {
             index,
             submitted,
             completed,
+            ring,
         } = &mut self.state
         {
             // The handle is pending, but its final CQE may already be queued.
@@ -712,8 +675,12 @@ impl<T: Operation, S> Drop for Op<T, S> {
                 }
             }
 
-            if cancel && self.flags & (CANCELABLE | CANCELING) == CANCELABLE {
-                Op::async_cancel(*index as u64);
+            if cancel
+                && self.flags & (CANCELABLE | CANCELING) == CANCELABLE
+                && let Some(ring) = ring.upgrade()
+            {
+                // Submit the cancellation to the same ring as the original operation.
+                let _ = ring.async_cancel(*index as u64);
             }
         }
     }
@@ -736,7 +703,7 @@ mod tests {
         }
 
         fn complete(self, _: CqeResult) -> Self::Output {
-            unreachable!("multishot uses on_cqe")
+            panic!("completion callback panicked");
         }
 
         fn error(self, _: io::Error) -> Self::Output {
@@ -750,10 +717,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn final_stream_callback_panic_leaves_no_pending_slot() {
-        let submitted = Rc::new(RefCell::new(Slab::new()));
-        let completed = Rc::new(RefCell::new(Slab::new()));
+    fn op_with_final_cqe<S>(
+        submitted: &Rc<RefCell<Slab<OpEntry>>>,
+        completed: &Rc<RefCell<Slab<CqeEntry>>>,
+    ) -> Op<PanicOnCqe, S> {
         let mut entry = OpEntry::default();
         SlabList::new(&mut entry.cqe, &mut completed.borrow_mut())
             .insert(CqeEntry {
@@ -767,17 +734,38 @@ mod tests {
             })
             .expect("queue final completion");
         let index = submitted.borrow_mut().insert(entry);
-        let mut op = Op::<_, MultiShot> {
+        Op {
             inner: Some(PanicOnCqe),
             state: OpState::Pending {
                 index,
-                submitted: Rc::downgrade(&submitted),
-                completed: Rc::downgrade(&completed),
+                submitted: Rc::downgrade(submitted),
+                completed: Rc::downgrade(completed),
+                ring: WeakSharedRing::default(),
             },
             flags: 0,
             _marker: PhantomData,
-        };
+        }
+    }
 
+    #[test]
+    fn final_single_callback_panic_retires_handle() {
+        let submitted = Rc::new(RefCell::new(Slab::new()));
+        let completed = Rc::new(RefCell::new(Slab::new()));
+        let mut op = op_with_final_cqe::<Single>(&submitted, &completed);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let result = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut op).poll(&mut cx)));
+
+        assert!(result.is_err());
+        assert!(submitted.borrow().is_empty());
+        assert!(matches!(op.state, OpState::Completed(None)));
+    }
+
+    #[test]
+    fn final_stream_callback_panic_leaves_no_pending_slot() {
+        let submitted = Rc::new(RefCell::new(Slab::new()));
+        let completed = Rc::new(RefCell::new(Slab::new()));
+        let mut op = op_with_final_cqe::<MultiShot>(&submitted, &completed);
         let mut cx = Context::from_waker(Waker::noop());
         let result = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut op).poll_next(&mut cx)));
 

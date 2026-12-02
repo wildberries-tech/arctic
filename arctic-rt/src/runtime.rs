@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use futures::pin_mut;
 use io_uring::IoUring;
-use io_uring::squeue::{self, Flags};
+use io_uring::squeue;
 use slab::Slab;
 use tracing::{trace, trace_span};
 
@@ -38,10 +38,9 @@ use crate::time::time_wheel::TimeWheel;
 use crate::time::{BtreeMapTimers, Reactor, TimeoutBackend, TimeoutBackendConfig};
 use crate::{Error, Result};
 
-use super::ring::SharedRing;
+use super::ring::{SKIP_SUCCESS_TOKEN, SharedRing, WeakSharedRing};
 
 static RUNTIME_ID: AtomicU64 = AtomicU64::new(0);
-static SKIP_SUCCESS_TOKEN: u64 = u64::MAX - 1;
 
 thread_local! {
     static CURRENT: RefCell<Option<Runtime>> = RefCell::default();
@@ -322,6 +321,10 @@ impl Runtime {
         Rc::downgrade(&self.completed)
     }
 
+    pub(crate) fn ring_weak(&self) -> WeakSharedRing {
+        self.ring.downgrade()
+    }
+
     pub(crate) fn reactor_weak(&self) -> Option<Weak<RefCell<Reactor>>> {
         self.reactor.as_ref().map(Rc::downgrade)
     }
@@ -343,11 +346,8 @@ impl Runtime {
         Ok(key)
     }
 
-    pub(crate) fn submit_and_forget(&self, sqe: squeue::Entry) -> io::Result<()> {
-        let sqe = sqe.user_data(SKIP_SUCCESS_TOKEN).flags(Flags::SKIP_SUCCESS);
-        {
-            self.ring.submit(sqe)?;
-        }
+    fn submit_and_forget(&self, sqe: squeue::Entry) -> io::Result<()> {
+        self.ring.submit_and_forget(sqe)?;
 
         trace!("submitted skip success");
         Ok(())
