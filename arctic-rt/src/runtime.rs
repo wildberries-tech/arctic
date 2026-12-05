@@ -13,7 +13,6 @@ use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::exit;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
@@ -39,7 +38,9 @@ use crate::{Error, Result};
 
 use super::ring::{SKIP_SUCCESS_TOKEN, SharedRing, WeakSharedRing};
 
-static RUNTIME_ID: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static BLOCKED_ON: Cell<bool> = const { Cell::new(false) };
+}
 
 scoped_tls::scoped_thread_local!(static CURRENT: Runtime);
 
@@ -55,8 +56,6 @@ where
 
 #[derive(Clone)]
 pub struct Runtime {
-    id: u64,
-
     ring: SharedRing,
 
     scheduler: Arc<Scheduler>,
@@ -84,6 +83,28 @@ impl Runtime {
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> Result<F::Output> {
+        struct BlockOnGuard {
+            _priv: (),
+        }
+
+        impl BlockOnGuard {
+            pub fn try_block() -> Result<Self> {
+                if BLOCKED_ON.get() {
+                    Err(Error::NestedBlockOn)
+                } else {
+                    BLOCKED_ON.set(true);
+                    Ok(Self { _priv: () })
+                }
+            }
+        }
+
+        impl Drop for BlockOnGuard {
+            fn drop(&mut self) {
+                BLOCKED_ON.replace(false);
+            }
+        }
+
+        let _guard = BlockOnGuard::try_block()?;
         self.enter(|| {
             let size = std::mem::size_of::<F>();
             if size > 2048 {
@@ -680,7 +701,6 @@ impl Builder {
         let uring = ring.clone();
 
         Ok(Runtime {
-            id: RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             ring,
             scheduler: Arc::new(
                 Scheduler::new_with(self.wake_batch_size).map_err(Error::BuildScheduler)?,
@@ -766,6 +786,7 @@ struct WakerRef<'a> {
 #[cfg(not(loom))]
 mod tests {
     use std::{
+        assert_matches,
         future::Future,
         io::Write,
         marker::PhantomData,
@@ -781,11 +802,11 @@ mod tests {
         thread::{self, ThreadId},
     };
 
-    use crate::buffer::ProvidedBuffer;
-    use crate::io::TcpStream;
     use crate::io::traits::Device;
     use crate::op::Op;
     use crate::op::recv::RecvProvided;
+    use crate::{Error, io::TcpStream};
+    use crate::{Runtime, buffer::ProvidedBuffer};
 
     async fn yield_now() {
         struct YieldNow {
@@ -970,5 +991,18 @@ mod tests {
 
         drop(write_tx);
         server.join().expect("join test server");
+    }
+
+    #[test]
+    fn block_on_inside_block_on_is_err() {
+        let rt1 = Runtime::builder().build().expect("runtime 1");
+        let result = rt1.block_on(async {
+            let rt2 = Runtime::builder().build().expect("runtime 2");
+            rt2.block_on(async { println!("test") })?;
+            Ok::<_, Error>(())
+        });
+
+        assert_matches!(result, Ok(Err(Error::NestedBlockOn)));
+        rt1.block_on(async {}).expect("block_on after completion");
     }
 }

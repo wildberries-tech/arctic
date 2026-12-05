@@ -161,6 +161,8 @@ pub enum Error {
     MissingTaskOutput,
     #[error("Task was shut down")]
     Shutdown,
+    #[error("Already blocked on")]
+    NestedBlockOn,
 }
 
 #[cfg(test)]
