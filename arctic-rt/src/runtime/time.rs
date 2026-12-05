@@ -113,7 +113,8 @@ impl Timer {
     }
 
     pub fn until(until: Instant) -> Result<Self, TimerError> {
-        let reactor = runtime::with_current(Runtime::reactor_weak)?.ok_or(TimerError::NoRuntime)?;
+        let reactor =
+            runtime::with_current(Runtime::reactor_weak).map_err(|_| TimerError::NoRuntime)?;
         let inner = reactor
             .map(|reactor| SleepInner::Reactor { until, reactor })
             .unwrap_or(SleepInner::IoUring { until, op: None });

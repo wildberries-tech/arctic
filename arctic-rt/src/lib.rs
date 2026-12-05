@@ -32,7 +32,7 @@ where
     F: Future + 'static,
     F::Output: 'static,
 {
-    Runtime::with_current(|rt| rt.spawn(f)).flatten()
+    runtime::with_current(|rt| rt.spawn(f)).flatten()
 }
 
 /// Spawn a task that may borrow non-`'static` data.
@@ -60,7 +60,7 @@ where
     F: Future + 'a,
     F::Output: 'a,
 {
-    Runtime::with_current(|rt| {
+    runtime::with_current(|rt| {
         // SAFETY: The caller must uphold the scoped-spawn lifetime contract.
         unsafe { rt.spawn_scoped(f) }
     })
@@ -68,11 +68,11 @@ where
 }
 
 pub fn acquire_fixed_buffer() -> Result<FixedBuffer> {
-    Runtime::with_current(|rt| rt.aquire_fixed_buffer())?
+    runtime::with_current(|rt| rt.aquire_fixed_buffer())?
 }
 
 pub fn acquire_provided_group(size: usize) -> Result<SharedBufferRing> {
-    Runtime::with_current(|rt| rt.aquire_buffer_ring(size))?
+    runtime::with_current(|rt| rt.aquire_buffer_ring(size))?
 }
 
 pub fn errno() -> Errno {

@@ -153,9 +153,9 @@ use io_uring::squeue::Entry as Sqe;
 use slab::Slab;
 use tracing::error;
 
-use crate::Runtime;
 use crate::buffer::{ProvidedBuffer, SharedBufferRing};
 use crate::ring::WeakSharedRing;
+use crate::runtime;
 use crate::runtime::storage::{SlabList, SlabListIndex};
 
 /// Permit explicit or drop-triggered asynchronous cancellation.
@@ -342,7 +342,7 @@ impl<T: Operation, S> Op<T, S> {
     pub fn submit(mut inner: T) -> Self {
         let sqe = inner.sqe();
 
-        let submission = Runtime::with_current(|rt| {
+        let submission = runtime::with_current(|rt| {
             rt.submit(sqe).map(|index| OpState::Pending {
                 index,
                 submitted: rt.submitted_weak(),
@@ -379,7 +379,7 @@ impl<T: Operation, S> Op<T, S> {
     fn submit_with_provided(mut inner: T, ring: SharedBufferRing) -> Self {
         let sqe = inner.sqe();
 
-        let submission = Runtime::with_current(|rt| {
+        let submission = runtime::with_current(|rt| {
             rt.submit_with_provided(sqe, ring)
                 .map(|index| OpState::Pending {
                     index,

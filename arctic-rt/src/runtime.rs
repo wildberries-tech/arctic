@@ -15,7 +15,6 @@ use std::process::exit;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use std::thread::AccessError;
 use std::time::{Duration, Instant};
 
 use futures::pin_mut;
@@ -42,15 +41,16 @@ use super::ring::{SKIP_SUCCESS_TOKEN, SharedRing, WeakSharedRing};
 
 static RUNTIME_ID: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    static CURRENT: RefCell<Option<Runtime>> = RefCell::default();
-}
+scoped_tls::scoped_thread_local!(static CURRENT: Runtime);
 
-fn with_current<F, R>(f: F) -> std::result::Result<Option<R>, AccessError>
+pub(crate) fn with_current<F, R>(f: F) -> Result<R>
 where
     F: FnOnce(&Runtime) -> R,
 {
-    CURRENT.try_with(|current| current.borrow().as_ref().map(f))
+    CURRENT
+        .is_set()
+        .then(|| CURRENT.with(f))
+        .ok_or(Error::NoRuntime)
 }
 
 #[derive(Clone)]
@@ -79,18 +79,19 @@ impl Runtime {
         Builder::default()
     }
 
-    pub fn enter(&self) -> Guard {
-        Guard::enter(self.clone())
+    pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        CURRENT.set(self, f)
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> Result<F::Output> {
-        let _guard = self.enter();
-        let size = std::mem::size_of::<F>();
-        if size > 2048 {
-            self.run_inner(Box::pin(future))
-        } else {
-            self.run_inner(future)
-        }
+        self.enter(|| {
+            let size = std::mem::size_of::<F>();
+            if size > 2048 {
+                self.run_inner(Box::pin(future))
+            } else {
+                self.run_inner(future)
+            }
+        })
     }
 
     fn park_and_maybe_sleep(&self, timeout: Option<Duration>) -> Result<bool> {
@@ -309,10 +310,6 @@ impl Runtime {
         Ok(handler)
     }
 
-    pub fn with_current<F: FnOnce(&Self) -> R, R>(f: F) -> Result<R> {
-        with_current(f)?.ok_or(Error::NoRuntime)
-    }
-
     pub(crate) fn submitted_weak(&self) -> Weak<RefCell<Slab<OpEntry>>> {
         Rc::downgrade(&self.submitted)
     }
@@ -341,16 +338,11 @@ impl Runtime {
             // SQEs only after a successful submit and finish timing on the final CQE.
             entry.insert(OpEntry::default());
         }
-
-        trace!("submitted");
         Ok(key)
     }
 
     fn submit_and_forget(&self, sqe: squeue::Entry) -> io::Result<()> {
-        self.ring.submit_and_forget(sqe)?;
-
-        trace!("submitted skip success");
-        Ok(())
+        self.ring.submit_and_forget(sqe)
     }
 
     pub(crate) fn submit_with_provided(
@@ -408,10 +400,7 @@ impl Runtime {
         }
     }
 
-    fn graceful_shutdown(&mut self) -> Result<()> {
-        // Install this runtime while task drops submit cancellation requests.
-        let _guard = self.enter();
-
+    fn graceful_shutdown(&self) -> Result<()> {
         // Mark the scheduler dead so enqueue requests that observe it are rejected.
         self.scheduler.dead();
 
@@ -482,14 +471,14 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        if Rc::strong_count(&self.completed) == 1 {
-            trace!("dropping runtime {}", self.id);
+        if Rc::strong_count(&self.completed) != 1 {
+            return;
+        }
 
-            if let Err(err) = self.graceful_shutdown() {
-                // Failed shutdown can leave kernel-owned resources pending.
-                eprintln!("Failed to shutdown runtime gracefully: {:?}", err);
-                exit(1)
-            }
+        if let Err(err) = self.enter(|| self.graceful_shutdown()) {
+            // Failed shutdown can leave kernel-owned resources pending.
+            eprintln!("Failed to shutdown runtime gracefully: {:?}", err);
+            exit(1)
         }
     }
 }
@@ -709,27 +698,6 @@ impl Builder {
 
             incomplete_tasks: Rc::default(),
         })
-    }
-}
-
-pub struct Guard {
-    old: Option<Runtime>,
-}
-
-impl Guard {
-    fn enter(new: Runtime) -> Self {
-        Self {
-            old: CURRENT.with(|rt| rt.borrow_mut().replace(new)),
-        }
-    }
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let old = self.old.take();
-        // The last runtime handle may re-enter CURRENT during shutdown.
-        let current = CURRENT.with(|rt| rt.replace(old));
-        drop(current);
     }
 }
 

@@ -3,12 +3,6 @@ use std::process::{Command, ExitCode};
 type Outcome = Result<(), &'static str>;
 
 #[arctic_rt::test]
-async fn unit_body_runs_in_runtime() {
-    arctic_rt::Runtime::with_current(|_| ()).expect("current runtime");
-    arctic_rt::yield_now().await;
-}
-
-#[arctic_rt::test]
 async fn successful_result_is_accepted() -> Result<(), &'static str> {
     arctic_rt::yield_now().await;
     Ok(())

@@ -178,16 +178,6 @@ fn explicit_cancel_uses_owner_outside_runtime() {
 }
 
 #[test]
-fn shutdown_when_guard_releases_last_runtime() {
-    isolated(|| {
-        let runtime = Runtime::builder().build().unwrap();
-        let guard = runtime.enter();
-        drop(runtime);
-        drop(guard);
-    });
-}
-
-#[test]
 fn shutdown_cancels_op_dropped_outside_runtime() {
     isolated(|| {
         let runtime = Runtime::builder().build().unwrap();
