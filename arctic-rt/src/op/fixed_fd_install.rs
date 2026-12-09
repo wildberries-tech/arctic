@@ -1,9 +1,10 @@
 use std::io;
+use std::os::fd::OwnedFd;
 
 use io_uring::squeue::Entry as Sqe;
 use io_uring::types::Fixed;
 
-use crate::op::{CqeResult, Op, Operation};
+use crate::op::{CqeResult, Op, Operation, Submission};
 
 pub struct FixedFdInstall {
     fd: Fixed,
@@ -11,16 +12,19 @@ pub struct FixedFdInstall {
 }
 
 impl Operation for FixedFdInstall {
-    type Output = io::Result<()>;
+    type Output = io::Result<OwnedFd>;
 
     fn sqe(&mut self) -> Sqe {
         io_uring::opcode::FixedFdInstall::new(self.fd, self.file_flags).build()
     }
 
-    fn complete(self, c: CqeResult) -> Self::Output {
-        let (result, _) = c.into_parts();
-        result?;
-        Ok(())
+    fn submission(&mut self) -> Submission {
+        // SAFETY: a successful install transfers a new process file descriptor.
+        unsafe { Submission::fd(self.sqe()) }
+    }
+
+    fn complete(self, cqe: CqeResult) -> Self::Output {
+        cqe.try_into_fd()
     }
 
     fn error(self, e: io::Error) -> Self::Output {

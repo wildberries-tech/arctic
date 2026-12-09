@@ -1,10 +1,9 @@
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 use io_uring::squeue::Entry as Sqe;
 
 use crate::io::SharedFd;
-use crate::op::{CqeResult, Op, Operation};
+use crate::op::{CqeResult, Op, Operation, Submission};
 
 /// Create a socket via io_uring (IORING_OP_SOCKET).
 pub struct Socket {
@@ -20,12 +19,13 @@ impl Operation for Socket {
         io_uring::opcode::Socket::new(self.domain, self.socket_type, self.protocol).build()
     }
 
-    fn complete(self, c: CqeResult) -> Self::Output {
-        let (result, _) = c.into_parts();
-        let fd = result?;
-        // SAFETY: kernel returns a valid file descriptor on success
-        let owned = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
-        Ok(SharedFd::from(owned))
+    fn submission(&mut self) -> Submission {
+        // SAFETY: a successful non-direct socket request transfers a new descriptor.
+        unsafe { Submission::fd(self.sqe()) }
+    }
+
+    fn complete(self, cqe: CqeResult) -> Self::Output {
+        cqe.try_into_fd().map(SharedFd::from)
     }
 
     fn error(self, e: io::Error) -> Self::Output {

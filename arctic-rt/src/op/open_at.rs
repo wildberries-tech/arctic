@@ -1,15 +1,12 @@
 use std::ffi::CString;
 use std::io;
 
-use std::os::fd::{OwnedFd, RawFd};
-use std::os::unix::io::FromRawFd;
-
 use io_uring::opcode;
 use io_uring::squeue::Entry as Sqe;
 use io_uring::types::Fd;
 
 use crate::io::SharedFd;
-use crate::op::{CqeResult, Op, Operation};
+use crate::op::{CqeResult, Op, Operation, Submission};
 
 pub struct OpenAt {
     dfd: Fd,
@@ -39,12 +36,13 @@ impl Operation for OpenAt {
             .build()
     }
 
+    fn submission(&mut self) -> Submission {
+        // SAFETY: a successful non-direct open transfers a new file descriptor.
+        unsafe { Submission::fd(self.sqe()) }
+    }
+
     fn complete(self, cqe: CqeResult) -> Self::Output {
-        let (result, _) = cqe.into_parts();
-        result.map(|fd| {
-            // SAFETY: successful opening returns a valid fd
-            SharedFd::from(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
-        })
+        cqe.try_into_fd().map(SharedFd::from)
     }
 
     fn error(self, err: io::Error) -> Self::Output {

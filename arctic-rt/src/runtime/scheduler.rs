@@ -83,6 +83,10 @@ impl Scheduler {
         cached_current_thread_id() == Some(self.owner_thread)
     }
 
+    pub(super) fn is_closed(&self) -> bool {
+        self.local_closed.get()
+    }
+
     pub(super) fn clear_pending_wakeup(&self) {
         self.state.fetch_and(!FLAG_WAKE_PENDING, Ordering::AcqRel);
     }

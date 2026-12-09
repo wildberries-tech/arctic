@@ -34,10 +34,6 @@ impl<'a> SlabList<'a> {
         Self { index, slab }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.index.begin == usize::MAX
-    }
-
     pub(crate) fn insert(&mut self, mut item: CqeEntry) -> Result<usize> {
         item.next = usize::MAX;
 
@@ -77,12 +73,6 @@ impl<'a> SlabList<'a> {
             self.slab.get_mut(self.index.end)
         } else {
             None
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        while self.index.begin != usize::MAX {
-            self.pop();
         }
     }
 }

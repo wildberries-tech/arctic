@@ -20,13 +20,13 @@ use futures::pin_mut;
 use io_uring::IoUring;
 use io_uring::squeue;
 use slab::Slab;
-use tracing::{trace, trace_span};
+use tracing::trace_span;
 
 use crate::buffer::{
     DEFAULT_MIN_AVAILABLE_BUFFERS, FixedBuffer, FixedBufferError, FixedBuffersPool,
     ProvidedBufferPool, SharedBufferRing,
 };
-use crate::op::{CqeEntry, CqeResult, OpEntry};
+use crate::op::{CqeEntry, OpEntry};
 use crate::runtime::eventfd::WAKEUP_TOKEN;
 use crate::runtime::scheduler::{Scheduler, seq};
 use crate::runtime::storage::SlabList;
@@ -149,13 +149,11 @@ impl Runtime {
     }
 
     fn process_completion_queue(&self) -> Result<()> {
-        let mut submitted = self.submitted.borrow_mut();
-        let mut completed = self.completed.borrow_mut();
         while let Some(cqe) = self.ring.next() {
-            let key = cqe.user_data() as usize;
+            let key = cqe.user_data();
 
             // Handle the reserved eventfd wakeup completion.
-            if cqe.user_data() == WAKEUP_TOKEN {
+            if key == WAKEUP_TOKEN {
                 // Queue another read so a later notification can wake the runtime.
                 self.wakeup_registered.set(false);
                 self.register_wakeup()?;
@@ -164,54 +162,40 @@ impl Runtime {
                 self.scheduler.clear_pending_wakeup();
 
                 continue;
-            } else if cqe.user_data() == SKIP_SUCCESS_TOKEN {
+            } else if key == SKIP_SUCCESS_TOKEN {
                 // Discard completions carrying the fire-and-forget token.
                 continue;
             }
 
-            let Some(cx) = submitted.get_mut(key) else {
-                return Err(Error::MissingOperation(cqe.user_data()));
-            };
+            let mut submitted = self.submitted.borrow_mut();
+            let entry = submitted
+                .get_mut(key as usize)
+                .ok_or(Error::MissingOperation(key))?;
 
             // TODO(metric): On the final CQE (!more), decrement pending SQEs and record
             // latency by opcode, including operations whose Op was dropped or cancelled.
-
-            // A selected-buffer CQE must be paired with its registered group.
-            let mut provided = None;
-            if let Some(idx) = io_uring::cqueue::buffer_select(cqe.flags()) {
-                // Account for the selected bytes even if the receiving task later
-                // abandons the completion.
-                let Some(ref group) = cx.providers else {
-                    // A selected buffer without its group violates the submission contract.
-                    return Err(Error::MissingProvidedBufferGroup(cqe.user_data()));
-                };
-
-                let kernel = io_uring::cqueue::buffer_more(cqe.flags());
-                provided = Some(group.take(idx, cqe.result() as usize, kernel));
-            }
+            let cqe = entry.decode_cqe(cqe)?;
 
             // Live handles consume their own completed slots. Abandoned handles
             // leave resources here until the runtime receives the final CQE.
-            if cx.leak.is_some() {
-                // The handle was dropped and its queued CQEs were cleared. Keep
-                // retained resources until the final completion, without waking a task.
-                if !io_uring::cqueue::more(cqe.flags()) {
-                    submitted.remove(key);
-                }
+            if entry.leak.is_some() {
+                let retired = (!cqe.has_more()).then(|| submitted.remove(key as usize));
+                drop(submitted);
+                drop(cqe);
+                drop(retired);
             } else {
-                let mut entry = CqeEntry {
-                    cqe: CqeResult::from(cqe),
-                    next: usize::MAX,
-                };
-
-                // Transfer the selected-buffer view to this queued completion.
-                entry.cqe.set_buffer(provided);
-
-                SlabList::new(&mut cx.cqe, &mut completed).insert(entry)?;
+                SlabList::new(&mut entry.cqe, &mut self.completed.borrow_mut()).insert(
+                    CqeEntry {
+                        cqe,
+                        next: usize::MAX,
+                    },
+                )?;
 
                 // Consume the waker to coalesce several CQEs into one notification.
-                if let Some(w) = cx.waker.take() {
-                    w.wake();
+                let waker = entry.waker.take();
+                drop(submitted);
+                if let Some(waker) = waker {
+                    waker.wake();
                 }
             }
         }
@@ -347,49 +331,25 @@ impl Runtime {
         self.reactor.as_ref().map(Rc::downgrade)
     }
 
-    pub(crate) fn submit(&self, sqe: squeue::Entry) -> io::Result<usize> {
+    pub(crate) fn submit(&self, sqe: squeue::Entry, op: OpEntry) -> io::Result<usize> {
+        if self.scheduler.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+
         let mut ud = self.submitted.borrow_mut();
         let entry = ud.vacant_entry();
         let key = entry.key();
         let sqe = sqe.user_data(key as u64);
 
-        {
-            self.ring.submit(sqe)?;
-            // TODO(metric): Store opcode/submission time in OpEntry and increment pending
-            // SQEs only after a successful submit and finish timing on the final CQE.
-            entry.insert(OpEntry::default());
-        }
+        self.ring.submit(sqe)?;
+        // TODO(metric): Store opcode/submission time in OpEntry and increment pending
+        // SQEs only after a successful submit and finish timing on the final CQE.
+        entry.insert(op);
         Ok(key)
     }
 
     fn submit_and_forget(&self, sqe: squeue::Entry) -> io::Result<()> {
         self.ring.submit_and_forget(sqe)
-    }
-
-    pub(crate) fn submit_with_provided(
-        &self,
-        sqe: squeue::Entry,
-        ring: SharedBufferRing,
-    ) -> io::Result<usize> {
-        let mut ud = self.submitted.borrow_mut();
-        let entry = ud.vacant_entry();
-        let key = entry.key();
-        let sqe = sqe.user_data(key as u64);
-
-        {
-            self.ring.submit(sqe)?;
-
-            // TODO(metric): Track pending SQEs and opcode latency as in submit(), including
-            // the full lifetime of multishot operations with provided buffers.
-            let op_entry = OpEntry {
-                providers: Some(ring),
-                ..Default::default()
-            };
-            entry.insert(op_entry);
-        }
-
-        trace!("submitted");
-        Ok(key)
     }
 
     pub(crate) fn aquire_fixed_buffer(&self) -> Result<FixedBuffer> {
@@ -439,27 +399,31 @@ impl Runtime {
         // Task shutdown drops task-owned Ops, whose Drop reclaims slots with a
         // buffered final CQE. Ops held by the caller can outlive the runtime, so
         // reclaim their completed slots here before waiting for pending operations.
-        let mut submitted = self.submitted.borrow_mut();
-        {
-            let mut completed = self.completed.borrow_mut();
-            submitted.retain(|_, op| {
-                let mut cqes = SlabList::new(&mut op.cqe, &mut completed);
-                if cqes.last_mut().is_some_and(|last| !last.cqe.has_more()) {
-                    cqes.clear();
-                    return false;
-                }
-
-                true
-            });
+        let mut next_key = 0;
+        loop {
+            let retired = {
+                let mut submitted = self.submitted.borrow_mut();
+                (next_key..submitted.capacity()).find_map(|key| {
+                    next_key = key + 1;
+                    let entry = submitted.get_mut(key)?;
+                    entry
+                        .has_final_cqe(&self.completed)
+                        .then(|| submitted.remove(key))
+                })
+            };
+            let Some(mut retired) = retired else {
+                break;
+            };
+            retired.drain_cqes(&self.completed);
         }
 
         // Retained operation resources do not imply that cancellation was submitted.
-        for (ud, _) in submitted.iter() {
+        for (ud, _) in self.submitted.borrow().iter() {
             let sqe = io_uring::opcode::AsyncCancel::new(ud as u64).build();
             self.submit_and_forget(sqe)?;
         }
 
-        while !submitted.is_empty() {
+        while !self.submitted.borrow().is_empty() {
             // Wait for completion, either normally or in response to cancellation.
             self.ring.wait_event(1, None)?;
 
@@ -469,17 +433,21 @@ impl Runtime {
                     continue;
                 }
 
-                // Ordinary completions must identify an existing pending slot.
-                submitted
-                    .get_mut(key as usize)
-                    .ok_or(Error::MissingOperation(key))?;
-
-                if !io_uring::cqueue::more(cqe.flags()) {
-                    submitted.remove(key as usize);
+                let (cqe, mut retired) = {
+                    let mut submitted = self.submitted.borrow_mut();
+                    let entry = submitted
+                        .get_mut(key as usize)
+                        .ok_or(Error::MissingOperation(key))?;
+                    let cqe = entry.decode_cqe(cqe)?;
+                    let retired = (!cqe.has_more()).then(|| submitted.remove(key as usize));
+                    (cqe, retired)
+                };
+                if let Some(retired) = &mut retired {
+                    retired.drain_cqes(&self.completed);
                 }
+                drop(cqe);
+                drop(retired);
 
-                // This shutdown path does not create views for selected buffers.
-                // It only drains CQEs and releases slots after final completion.
                 // TODO(metric): Include this path in final-CQE latency and pending accounting.
             }
         }
@@ -788,9 +756,10 @@ mod tests {
     use std::{
         assert_matches,
         future::Future,
-        io::Write,
+        io::{Read, Write},
         marker::PhantomData,
-        net::TcpListener,
+        net::{TcpListener, TcpStream as StdTcpStream},
+        os::fd::OwnedFd,
         pin::Pin,
         rc::Rc,
         sync::{
@@ -800,13 +769,46 @@ mod tests {
         },
         task::{Context, Poll, Waker},
         thread::{self, ThreadId},
+        time::Duration,
     };
 
     use crate::io::traits::Device;
     use crate::op::Op;
     use crate::op::recv::RecvProvided;
-    use crate::{Error, io::TcpStream};
+    use crate::{
+        Error,
+        io::{SharedFd, TcpStream},
+    };
     use crate::{Runtime, buffer::ProvidedBuffer};
+
+    #[test_case::test_case(false, false; "abandoned_before_drain")]
+    #[test_case::test_case(true, false; "abandoned_after_drain")]
+    #[test_case::test_case(false, true; "shutdown_before_drain")]
+    #[test_case::test_case(true, true; "shutdown_after_drain")]
+    fn unconsumed_accept_closes_socket(buffered: bool, shutdown: bool) {
+        let rt = Runtime::builder().build().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut peer = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let listener = SharedFd::from(OwnedFd::from(listener));
+        let timeout = Duration::from_secs(2);
+        peer.set_read_timeout(Some(timeout)).unwrap();
+
+        let accept = rt.enter(|| Op::accept(&listener));
+        assert!(rt.ring.wait_event(1, Some(timeout)).unwrap());
+        if buffered {
+            rt.process_completion_queue().unwrap();
+        }
+
+        if shutdown {
+            drop(rt);
+            drop(accept);
+        } else {
+            drop(accept);
+            rt.process_completion_queue().unwrap();
+        }
+
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
 
     async fn yield_now() {
         struct YieldNow {

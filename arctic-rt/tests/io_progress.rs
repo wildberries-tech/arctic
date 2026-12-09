@@ -136,6 +136,99 @@ fn io_progress(mode: Mode, busy: bool) {
 }
 
 #[test]
+fn forwarded_submission_preserves_owned_fd() {
+    use std::{
+        fs::File,
+        io::{self, Read},
+        os::fd::AsFd,
+    };
+
+    use arctic_rt::op::{CqeResult, Operation, Submission, open_at::OpenAt};
+    use io_uring::{squeue::Entry as Sqe, types::Fd};
+
+    struct WrappedOpen {
+        inner: OpenAt,
+        submitted: bool,
+    }
+
+    impl Operation for WrappedOpen {
+        type Output = io::Result<SharedFd>;
+
+        fn sqe(&mut self) -> Sqe {
+            panic!("Op::submit must use the submission override");
+        }
+
+        fn submission(&mut self) -> Submission {
+            assert!(!self.submitted, "submission must be called once");
+            self.submitted = true;
+            self.inner.submission()
+        }
+
+        fn complete(self, cqe: CqeResult) -> Self::Output {
+            self.inner.complete(cqe)
+        }
+
+        fn error(self, err: io::Error) -> Self::Output {
+            self.inner.error(err)
+        }
+    }
+
+    isolated(|| {
+        let runtime = Runtime::builder().build().unwrap();
+        let fd = runtime
+            .block_on(async {
+                Op::submit(WrappedOpen {
+                    inner: OpenAt::new(
+                        Fd(libc::AT_FDCWD),
+                        c"/dev/null".to_owned(),
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                        0,
+                    ),
+                    submitted: false,
+                })
+                .await
+                .unwrap()
+                .unwrap()
+            })
+            .unwrap();
+
+        let mut file = File::from(fd.as_fd().try_clone_to_owned().unwrap());
+        assert_eq!(file.read(&mut [0]).unwrap(), 0);
+    });
+}
+
+#[test]
+fn accept_unix_returns_peer_path() {
+    use std::{fs, os::fd::OwnedFd, os::unix::net::UnixListener};
+
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    isolated(|| {
+        let directory = std::env::temp_dir().join(format!("arctic-accept-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let server_path = directory.join("server.sock");
+        let client_path = directory.join("client.sock");
+        let listener = UnixListener::bind(&server_path).unwrap();
+        let client = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        client.bind(&SockAddr::unix(&client_path).unwrap()).unwrap();
+        client
+            .connect(&SockAddr::unix(&server_path).unwrap())
+            .unwrap();
+
+        let listener = SharedFd::from(OwnedFd::from(listener));
+        let runtime = Runtime::builder().build().unwrap();
+        let (_, address) = runtime
+            .block_on(async { Op::accept_unix(&listener).await.unwrap().unwrap() })
+            .unwrap();
+        fs::remove_file(server_path).unwrap();
+        fs::remove_file(&client_path).unwrap();
+        fs::remove_dir(directory).unwrap();
+
+        assert_eq!(address.unwrap().as_pathname(), Some(client_path.as_path()));
+    });
+}
+
+#[test]
 fn shutdown_reclaims_buffered_final_cqe_of_live_op() {
     isolated(|| {
         let runtime = Runtime::builder().build().unwrap();
