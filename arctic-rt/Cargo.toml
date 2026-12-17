@@ -24,7 +24,7 @@ scoped-tls = "1.0.1"
 slab = "0.4.12"
 socket2 = "0.6.5"
 thiserror = "2.0.21"
-tracing = { version = "0.1.44", features = ["release_max_level_info"] }
+tracing = "0.1.44"
 
 # Local dependencies
 arctic-macros = { workspace = true }

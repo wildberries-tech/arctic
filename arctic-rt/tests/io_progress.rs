@@ -9,7 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arctic_rt::{Builder, IoUringOptions, Runtime, io::SharedFd, op::Op};
+use arctic_rt::{
+    Builder, IoUringOptions, Runtime,
+    io::SharedFd,
+    op::{Op, recv::Recv},
+};
 use test_case::test_case;
 
 #[derive(Clone, Copy, Debug)]
@@ -250,19 +254,24 @@ fn shutdown_reclaims_buffered_final_cqe_of_live_op() {
     });
 }
 
+fn pending_recv(runtime: &Runtime, fd: &SharedFd) -> Op<Recv<Vec<u8>>> {
+    let (recv, nop) = runtime.enter(|| (Op::recv(fd, vec![0u8; 1], 0), Op::nop()));
+    // Drive the ring until the NOP completes, leaving recv pending for cancellation.
+    runtime
+        .block_on(nop)
+        .unwrap()
+        .flatten()
+        .expect("NOP failed");
+    recv
+}
+
 #[test]
 fn explicit_cancel_uses_owner_outside_runtime() {
     isolated(|| {
         let runtime = Runtime::builder().build().unwrap();
         let (socket, _peer) = UnixStream::pair().unwrap();
         let fd = SharedFd::from(std::os::fd::OwnedFd::from(socket));
-        let mut recv = runtime
-            .block_on(async {
-                let recv = Op::recv(&fd, vec![0u8; 1], 0);
-                Op::nop().await.unwrap().unwrap();
-                recv
-            })
-            .unwrap();
+        let mut recv = pending_recv(&runtime, &fd);
 
         recv.cancel();
         let (result, _) = runtime.block_on(recv).unwrap().unwrap();
@@ -276,13 +285,7 @@ fn shutdown_cancels_op_dropped_outside_runtime() {
         let runtime = Runtime::builder().build().unwrap();
         let (socket, _peer) = UnixStream::pair().unwrap();
         let fd = SharedFd::from(std::os::fd::OwnedFd::from(socket));
-        let recv = runtime
-            .block_on(async {
-                let recv = Op::recv(&fd, vec![0u8; 1], 0);
-                Op::nop().await.unwrap().unwrap();
-                recv
-            })
-            .unwrap();
+        let recv = pending_recv(&runtime, &fd);
 
         drop(recv);
         drop(runtime);
