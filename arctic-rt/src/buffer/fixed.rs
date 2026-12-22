@@ -169,6 +169,227 @@ impl FixedBuffersPool {
     }
 }
 
+/// An owned byte range from a pool of memory registered with `io_uring`.
+///
+/// Enable the pool with [`Builder::fixed_buffers`](crate::Builder::fixed_buffers)
+/// and call [`crate::acquire_fixed_buffer`] inside that runtime. The application
+/// chooses a buffer before submitting I/O. Use it on the runtime that registered
+/// it, since registration indices are local to an `io_uring` instance.
+///
+/// # When to use fixed buffers
+///
+/// Use a pool when many operations need similarly sized buffers. Pooling
+/// avoids allocating a new payload buffer for each request.
+///
+/// Fixed buffers also reduce page-pinning overhead. The kernel pins the pool's
+/// memory pages once when the runtime registers them with `io_uring`. Operations
+/// that use the registration can reuse those pinned pages instead of pinning
+/// and unpinning them for each request. Ordinary `send` and `recv` calls reuse
+/// the allocation but do not use the registration.
+///
+/// - **TCP proxies and tunnels.** Receive a chunk from one connection and
+///   forward the same buffer to another. Waiting for the send before reading
+///   again bounds the buffered data per direction, even with a slow peer.
+/// - **Large responses and replication streams.** Encode a batch directly into
+///   `buffer.as_mut()` and pass the populated range to
+///   [`Op::send_zc_fixed`](crate::op::Op::send_zc_fixed). This requests a
+///   zero-copy send using the registration index. The kernel may still copy.
+/// - **UDP services.** Reuse a buffer for each receive and reply. For small
+///   datagrams, compare against a reusable `Vec<u8>` before pinning memory.
+/// - **File servers.** Read a block with [`Op::read_fixed`](crate::op::Op::read_fixed)
+///   and send the populated range without staging it in a second buffer.
+///   For uploads, [`Op::write_fixed`](crate::op::Op::write_fixed) can write a
+///   received chunk to disk. Both file operations reuse the registration.
+///
+/// Registration costs time at startup and pins memory even when the pool is
+/// idle. Size the pool for the number of buffers held concurrently, including
+/// in-flight operations. For occasional I/O or widely varying request sizes,
+/// a reusable `Vec<u8>` is often simpler.
+///
+/// # Acquire, split, and recycle a buffer
+///
+/// Acquisition never waits. A slot returns to the pool only when its last
+/// handle is dropped, including any parts made with
+/// [`SplitBuffer::split_off`](crate::buffer::SplitBuffer::split_off).
+///
+/// ```
+/// use arctic_rt::buffer::SplitBuffer;
+/// use arctic_rt::{Error, Result, Runtime, acquire_fixed_buffer};
+///
+/// fn main() -> Result<()> {
+///     let runtime = Runtime::builder().fixed_buffers(1, 4096).build()?;
+///
+///     runtime.block_on(async {
+///         let mut header = acquire_fixed_buffer()?;
+///         let body = header.split_off(16);
+///         assert_eq!(body.len(), 4096 - 16);
+///
+///         drop(header);
+///         let result = acquire_fixed_buffer();
+///         assert!(matches!(result, Err(Error::FixedBuffersExhausted)));
+///
+///         drop(body);
+///         let recycled = acquire_fixed_buffer()?;
+///         assert_eq!(recycled.len(), 4096);
+///         Ok(())
+///     })?
+/// }
+/// ```
+///
+/// # Echo TCP data with a registered send buffer
+///
+/// This server handles one client on a kernel that supports `IORING_OP_SEND_ZC`.
+/// The receive uses the pool allocation. The send uses its registration and
+/// returns the buffer only after the kernel releases it, not necessarily when
+/// the peer has read the data. Retry short sends with the unsent suffix.
+///
+/// ```no_run
+/// use std::io::{Error, ErrorKind};
+///
+/// use arctic_rt::buffer::SliceTrait;
+/// use arctic_rt::io::TcpListener;
+/// use arctic_rt::io::traits::Device;
+/// use arctic_rt::op::Op;
+/// use arctic_rt::{Result, Runtime, acquire_fixed_buffer};
+///
+/// fn main() -> Result<()> {
+///     let runtime = Runtime::builder().fixed_buffers(1, 64 * 1024).build()?;
+///
+///     runtime.block_on(async {
+///         let listener = TcpListener::bind(([127, 0, 0, 1], 8080).into(), 128).await?;
+///         let (stream, _) = listener.accept().await?;
+///         let fd = stream.fd();
+///         let mut buffer = acquire_fixed_buffer()?;
+///
+///         loop {
+///             let (result, chunk) = Op::recv(fd, buffer, 0).await?;
+///             let len = result?;
+///
+///             if len == 0 {
+///                 return Ok(());
+///             }
+///
+///             let mut pending = chunk.slice(..len)?;
+///
+///             while !pending.is_empty() {
+///                 let send = Op::send_zc_fixed(fd, pending, libc::MSG_NOSIGNAL, 0);
+///                 let (result, chunk) = send.await?;
+///                 let sent = result?;
+///
+///                 if sent == 0 {
+///                     return Err(Error::from(ErrorKind::WriteZero).into());
+///                 }
+///
+///                 pending = chunk.slice(sent..)?;
+///             }
+///
+///             buffer = pending.into_inner();
+///         }
+///     })?
+/// }
+/// ```
+///
+/// With one buffer per connection, even an idle client holds a slot. A slow
+/// sender or receiver can therefore keep other connections from acquiring one.
+/// Limit concurrent handlers to the pool capacity or use
+/// [`Op::recv_provided`](crate::op::Op::recv_provided) with a separate provided
+/// buffer ring so the kernel selects a buffer when data arrives.
+///
+/// # Reuse one buffer for a UDP request and reply
+///
+/// A connected UDP socket can reply to its peer using the received bytes.
+/// [`UdpSocket::recv`](crate::io::UdpSocket::recv) reports the original datagram
+/// length. The checked slice rejects truncated datagrams and keeps empty ones.
+/// Never send the entire slot after a short receive, as the tail may contain
+/// data from an earlier request.
+///
+/// ```
+/// use arctic_rt::buffer::SliceTrait;
+/// use arctic_rt::io::UdpSocket;
+/// use arctic_rt::{Result, Runtime, acquire_fixed_buffer};
+///
+/// fn main() -> Result<()> {
+///     let runtime = Runtime::builder().fixed_buffers(1, 2048).build()?;
+///
+///     runtime.block_on(async {
+///         let addr = ([127, 0, 0, 1], 0).into();
+///         let server = UdpSocket::bind(addr).await?;
+///         let client = UdpSocket::bind(addr).await?;
+///         server.connect(client.local_addr()?).await?;
+///         client.connect(server.local_addr()?).await?;
+///         let mut buffer = acquire_fixed_buffer()?;
+///
+///         for request in ["first request", "next"] {
+///             let (sent, _) = client.send(request.as_bytes().to_vec()).await?;
+///             assert_eq!(sent?, request.len());
+///
+///             let (received, chunk) = server.recv(buffer).await?;
+///             let payload = chunk.slice(..received?)?;
+///             let (sent, payload) = server.send(payload).await?;
+///             assert_eq!(sent?, request.len());
+///             buffer = payload.into_inner();
+///
+///             let (received, reply) = client.recv(vec![0; 2048]).await?;
+///             assert_eq!(reply.slice(..received?)?.as_ref(), request.as_bytes());
+///         }
+///
+///         Ok(())
+///     })?
+/// }
+/// ```
+///
+/// # Copy a file with one registered buffer
+///
+/// Recycled buffers are not cleared. A read returns the buffer with its original
+/// length, so write only the bytes reported by the completion. Slicing keeps the
+/// registration intact, including when a short write leaves a suffix to retry.
+///
+/// ```no_run
+/// use std::io::{Error, ErrorKind};
+///
+/// use arctic_rt::buffer::SliceTrait;
+/// use arctic_rt::io::File;
+/// use arctic_rt::io::traits::Device;
+/// use arctic_rt::op::Op;
+/// use arctic_rt::{Result, Runtime, acquire_fixed_buffer};
+///
+/// fn main() -> Result<()> {
+///     let runtime = Runtime::builder().fixed_buffers(1, 64 * 1024).build()?;
+///
+///     runtime.block_on(async {
+///         let source = File::open("input.bin", libc::O_RDONLY, 0).await?;
+///         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+///         let target = File::open("output.bin", flags, 0o600).await?;
+///         let mut buffer = acquire_fixed_buffer()?;
+///         let mut offset = 0;
+///
+///         loop {
+///             let (result, chunk) = Op::read_fixed(source.fd(), buffer, offset).await?;
+///             let read = result?;
+///
+///             if read == 0 {
+///                 return Ok(());
+///             }
+///
+///             let mut pending = chunk.slice(..read)?;
+///
+///             while !pending.is_empty() {
+///                 let (result, chunk) = Op::write_fixed(target.fd(), pending, offset).await?;
+///                 let written = result?;
+///
+///                 if written == 0 {
+///                     return Err(Error::from(ErrorKind::WriteZero).into());
+///                 }
+///
+///                 offset += written as u64;
+///                 pending = chunk.slice(written..)?;
+///             }
+///
+///             buffer = pending.into_inner();
+///         }
+///     })?
+/// }
+/// ```
 #[derive(Debug)]
 pub struct FixedBuffer {
     buffer: NonNull<u8>,
@@ -180,6 +401,8 @@ pub struct FixedBuffer {
 }
 
 impl FixedBuffer {
+    /// The registration index of the backing memory chunk, not a unique buffer ID.
+    /// Several buffers can occupy different ranges of the same chunk.
     pub fn idx(&self) -> u16 {
         self.idx
     }

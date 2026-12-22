@@ -46,15 +46,50 @@ fn as_mut_slice<'a>(ptr: NonNull<u8>, start: usize, end: usize) -> &'a mut [u8] 
 
 // TODO: Make raw-buffer and view contracts unsafe or seal their implementations
 // safe slice helpers and I/O submission currently trust their pointers and lengths.
+/// Contiguous byte storage that an I/O operation can take by value.
+///
+/// Every `IOBuffer` automatically implements [`BufferView`] over the whole
+/// buffer. Use [`IOBufferMut`] for storage that can also receive data.
+///
+/// # Implementation requirements
+///
+/// Arctic trusts the pointer and lengths when constructing slices and submitting
+/// I/O. Moving the buffer must not move its bytes. The initialized prefix must
+/// stay readable at the reported address while an operation holds the buffer,
+/// and its length must never exceed the total capacity.
+///
+/// ```
+/// use arctic_rt::buffer::IOBuffer;
+///
+/// let mut buffer = Vec::<u8>::with_capacity(4096);
+/// assert_eq!(buffer.init(), 0);
+/// assert!(buffer.total() >= 4096);
+///
+/// buffer.extend_from_slice(b"ping");
+/// assert_eq!(buffer.init(), 4);
+/// ```
 pub trait IOBuffer: Unpin + 'static {
+    /// A non-null pointer to the start of the buffer, even when it is empty.
     fn as_ptr(&self) -> *const u8;
 
+    /// The number of initialized bytes starting at [`Self::as_ptr`].
     fn init(&self) -> usize;
 
+    /// The buffer's capacity in bytes, including any uninitialized space.
     fn total(&self) -> usize;
 }
 
+/// An [`IOBuffer`] that permits exclusive writes to its initialized bytes.
+///
+/// Every `IOBufferMut` automatically implements [`BufferViewMut`]. Operations
+/// such as [`Op::recv`](crate::op::Op::recv) use [`IOBuffer::init`] as the
+/// destination length. Use `vec![0; size]` rather than `Vec::with_capacity(size)`
+/// to make `size` bytes available for a receive.
 pub trait IOBufferMut: IOBuffer {
+    /// A writable pointer to the same start address as [`IOBuffer::as_ptr`].
+    ///
+    /// Implementations must prevent conflicting access to the destination
+    /// while a mutable slice or an in-flight operation can write to it.
     fn as_mut_ptr(&mut self) -> *mut u8;
 }
 
@@ -91,21 +126,68 @@ pub trait SplitBuffer: IOBuffer {
     }
 }
 
+/// A contiguous range of a backing [`IOBuffer`].
+///
+/// Accept `BufferView` in code that reads from either a whole buffer or a
+/// [`Slice`]. The view's pointer and lengths describe only the selected range.
+/// The backing buffer remains accessible for metadata such as a fixed buffer's
+/// registration index.
+///
+/// Implementations must keep the backing storage alive across moves and ensure
+/// the view's initialized bytes lie within the buffer's initialized range.
+///
+/// ```
+/// use arctic_rt::buffer::{BufferView, SliceError, SliceTrait, as_slice_from_view};
+///
+/// fn main() -> Result<(), SliceError> {
+///     let body = b"HDR:hello".to_vec().slice(4..)?;
+///     assert_eq!(as_slice_from_view(&body), b"hello");
+///     assert_eq!(body.init(), 5);
+///     assert_eq!(body.buffer().len(), 9);
+///     Ok(())
+/// }
+/// ```
 pub trait BufferView: Unpin + 'static {
+    /// The storage type underlying this view, such as `Vec<u8>` or [`FixedBuffer`].
     type Buffer: IOBuffer;
 
+    /// A non-null pointer to the start of the view, including any byte offset.
     fn as_ptr(&self) -> *const u8;
 
+    /// The number of initialized bytes readable from [`Self::as_ptr`].
     fn init(&self) -> usize;
 
+    /// The capacity exposed by the view, in bytes. For a [`Slice`] this is
+    /// the slice length, even if the backing buffer has spare capacity.
     fn total(&self) -> usize;
 
+    /// Borrow the backing buffer without restricting it to the view's range.
     fn buffer(&self) -> &Self::Buffer;
 }
 
+/// A [`BufferView`] that permits writes within the selected range.
+///
+/// Use this bound for read and receive destinations. A mutable [`Slice`] lets
+/// an operation fill part of a buffer without overwriting the surrounding bytes.
+///
+/// ```
+/// use arctic_rt::buffer::{SliceError, SliceTrait, as_slice_mut_from_view};
+///
+/// fn main() -> Result<(), SliceError> {
+///     let mut field = b"id: 00".to_vec().slice(4..)?;
+///     as_slice_mut_from_view(&mut field).copy_from_slice(b"42");
+///     assert_eq!(field.into_inner(), b"id: 42");
+///     Ok(())
+/// }
+/// ```
 pub trait BufferViewMut: BufferView<Buffer = Self::BufferMut> {
+    /// The same backing type as [`BufferView::Buffer`], with mutable access.
     type BufferMut: IOBufferMut;
 
+    /// A writable pointer to the same start address as [`BufferView::as_ptr`].
+    ///
+    /// The first [`BufferView::init`] bytes must be exclusively writable for
+    /// the duration of a mutable borrow or an in-flight write to the view.
     fn as_mut_ptr(&mut self) -> *mut u8;
 }
 

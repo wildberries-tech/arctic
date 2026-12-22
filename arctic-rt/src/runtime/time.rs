@@ -1,24 +1,128 @@
-//! Runtime timers and time limits for futures.
+//! Asynchronous timers and time limits for futures.
 //!
-//! Timer creation uses the current runtime and can fail with TimerError.
-//! A timer yields a result with TimerError. Registration starts when it is polled.
-//! `Timer::never` always remains pending and does not require a current runtime.
+//! See [`Timer`] for examples of waiting before a retry, scheduling periodic
+//! work without accumulating drift, and disabling a timer. To put a time limit
+//! on another future, use [`TimeoutExt::timeout`].
 //!
-//! `TimeoutBackendConfig` selects the backend:
-//! - `IoUring` (the default) submits `Op::timeout` on first poll if the deadline
-//!   is still in the future. An already-expired timer completes immediately.
-//! - `BtreeMap` stores deadlines in a shared sorted map.
-//! - `TimeWheel` stores deadlines in configurable slots and time lines.
+//! # Choosing a timer backend
 //!
-//! Reactor-backed timers register or update their wakers on poll. The runtime wakes
-//! expired timers and uses the next deadline when waiting for I/O. Dropping a timer
-//! removes its registration when the reactor can be borrowed. An io_uring timer's
-//! pending operation follows the resource-lifetime rules of `Op`.
+//! Set the backend once per runtime with [`Builder::timeout_backend`](crate::Builder::timeout_backend).
+//! The choice applies to both [`Timer`] and [`TimeoutExt`]. You can switch
+//! backends without changing the tasks that use them.
 //!
-//! `TimeoutExt::timeout` and `maybe_timeout` return `Result<Timeout<_>>`. The wrapper
-//! returns `Some(output)` when the inner future is ready and `None` when the timer
-//! finishes, including with an error. The inner future is polled first, so it wins
-//! when both are ready in the same poll. `maybe_timeout(None)` uses `Timer::never`.
+//! ## `IoUring` — general-purpose default
+//!
+//! Start here for occasional sleeps, retry delays, or a few concurrent timeouts.
+//! Each timer whose deadline is still in the future on first poll submits one
+//! [`Op::timeout`](crate::op::Op::timeout) to the kernel. No user-space timer
+//! table is needed. If many requests finish before their timeouts expire,
+//! consider a user-space backend to avoid submitting a timeout per request.
+//!
+//! [`crate::block_on`] uses this backend by default. To select it explicitly:
+//!
+//! ```
+//! use std::time::Duration;
+//!
+//! use arctic_rt::time::{TimeoutBackendConfig, Timer};
+//! use arctic_rt::{Result, Runtime};
+//!
+//! fn main() -> Result<()> {
+//!     let runtime = Runtime::builder()
+//!         .timeout_backend(TimeoutBackendConfig::IoUring)
+//!         .build()?;
+//!
+//!     runtime.block_on(async {
+//!         Timer::after(Duration::from_millis(10))?.await?;
+//!         Ok(())
+//!     })?
+//! }
+//! ```
+//!
+//! ## `BtreeMap` — varied deadlines and frequent cancellation
+//!
+//! Choose this for a mix of short request timeouts and long idle deadlines,
+//! or when most timers are dropped before they fire. The runtime stores
+//! deadlines in an ordered map and uses the earliest one to limit its I/O
+//! wait. The map grows with the number of pending timers and requires no
+//! choice of slot size or time window.
+//!
+//! ```
+//! use std::time::Duration;
+//!
+//! use arctic_rt::time::{TimeoutBackendConfig, TimeoutExt};
+//! use arctic_rt::{Result, Runtime};
+//!
+//! fn main() -> Result<()> {
+//!     let runtime = Runtime::builder()
+//!         .timeout_backend(TimeoutBackendConfig::BtreeMap)
+//!         .build()?;
+//!
+//!     runtime.block_on(async {
+//!         let request = async {
+//!             arctic_rt::yield_now().await;
+//!             42
+//!         };
+//!
+//!         let reply = request.timeout(Duration::from_secs(1))?.await;
+//!         assert_eq!(reply, Some(42));
+//!         Ok(())
+//!     })?
+//! }
+//! ```
+//!
+//! ## `TimeWheel` — many timers with predictable deadlines
+//!
+//! Consider this for a busy service with many short request deadlines spread
+//! across a known time range. The wheel preallocates slots for consecutive
+//! time windows. Deadlines outside those windows and entries that do not fit
+//! in a slot go into an overflow map. If most deadlines fall in one slot or
+//! far beyond the windows, compare against `BtreeMap` before tuning the wheel.
+//!
+//! [`TimeWheelConfig::default`] uses three one-second windows, one-millisecond
+//! slots, and five entries per slot. Smaller slots or more entries per slot
+//! increase memory use. Slot duration controls how deadlines are grouped,
+//! not how quickly a task is guaranteed to resume.
+//!
+//! ```
+//! use std::time::Duration;
+//!
+//! use arctic_rt::time::{TimeWheelConfig, TimeoutBackendConfig, Timer};
+//! use arctic_rt::{Result, Runtime};
+//!
+//! fn main() -> Result<()> {
+//!     let wheel = TimeWheelConfig {
+//!         window: Duration::from_secs(2),
+//!         slot_duration: Duration::from_millis(5),
+//!         ..TimeWheelConfig::default()
+//!     };
+//!
+//!     let runtime = Runtime::builder()
+//!         .timeout_backend(TimeoutBackendConfig::TimeWheel(wheel))
+//!         .build()?;
+//!
+//!     runtime.block_on(async {
+//!         Timer::after(Duration::from_millis(10))?.await?;
+//!         Ok(())
+//!     })?
+//! }
+//! ```
+//!
+//! # Registration and cancellation
+//!
+//! Creating and awaiting a timer can each fail with [`TimerError`]. Registration
+//! starts on the first poll. [`Timer::never`] stays pending without a runtime.
+//! The two user-space backends update the task's waker on poll and remove a
+//! dropped timer when the reactor can be borrowed. A pending kernel timeout
+//! follows the resource-lifetime rules of [`Op`].
+//!
+//! # Time limits on futures
+//!
+//! [`TimeoutExt::timeout`] and [`TimeoutExt::maybe_timeout`] return a
+//! [`Timeout`] wrapper or an error if timer creation fails. Awaiting the wrapper
+//! yields `Some(output)` if the inner future completes first, or `None` if the
+//! timer finishes, including with an error.
+//! The inner future wins if both are ready in the same poll. Passing `None`
+//! to `maybe_timeout` disables the time limit using [`Timer::never`].
 
 mod time_line;
 mod time_slot;
@@ -96,6 +200,65 @@ enum SleepInner {
     Disabled,
 }
 
+/// A one-shot future that waits for a deadline without blocking the worker thread.
+///
+/// Use [`Timer::after`] for a relative delay or [`Timer::until`] for a specific
+/// [`Instant`]. Both capture the deadline at construction and use the current
+/// runtime's [timer backend](crate::Builder::timeout_backend). Registration
+/// starts on the first poll. If the deadline has already passed by then, the
+/// timer completes immediately.
+///
+/// # Wait before retrying
+///
+/// Create the timer inside the `async` block so the runtime is current. The
+/// first `?` checks timer creation and the second checks the result of waiting.
+/// Other tasks can run during the delay.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use arctic_rt::time::Timer;
+/// use arctic_rt::{Result, block_on};
+///
+/// fn main() -> Result<()> {
+///     block_on(async {
+///         Timer::after(Duration::from_millis(10))?.await?;
+///         println!("Ready to retry");
+///         Ok(())
+///     })?
+/// }
+/// ```
+///
+/// To limit how long another future may run, use [`TimeoutExt::timeout`]
+/// instead of awaiting a timer before or after the operation.
+///
+/// # Run periodic work on a fixed schedule
+///
+/// Create a new timer for each tick. Advance the previous deadline by one
+/// period so time spent doing work does not shift all subsequent ticks.
+/// If work overruns a deadline, this loop catches up without skipping ticks.
+/// Use [`Timer::after`] instead to wait a full period after each iteration.
+///
+/// ```
+/// use std::time::{Duration, Instant};
+///
+/// use arctic_rt::time::Timer;
+/// use arctic_rt::{Result, block_on};
+///
+/// fn main() -> Result<()> {
+///     block_on(async {
+///         let period = Duration::from_millis(10);
+///         let mut deadline = Instant::now() + period;
+///
+///         for tick in 1..=3 {
+///             Timer::until(deadline)?.await?;
+///             println!("Heartbeat {tick}");
+///             deadline += period;
+///         }
+///         Ok(())
+///     })?
+/// }
+/// ```
 #[must_use = "futures do nothing unless polled"]
 #[derive(Debug)]
 pub struct Timer {
@@ -104,6 +267,13 @@ pub struct Timer {
 }
 
 impl Timer {
+    /// Wait for `duration` measured from this call, not from the first poll.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TimerError::InvalidDuration`] if the deadline cannot be
+    /// represented as an [`Instant`], or [`TimerError::NoRuntime`] if there
+    /// is no accessible runtime on this thread.
     pub fn after(duration: Duration) -> Result<Self, TimerError> {
         Self::until(
             Instant::now()
@@ -112,6 +282,12 @@ impl Timer {
         )
     }
 
+    /// Wait until the given deadline. A deadline in the past is valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TimerError::NoRuntime`] if there is no accessible runtime on
+    /// this thread, even when the deadline has already passed.
     pub fn until(until: Instant) -> Result<Self, TimerError> {
         let reactor =
             runtime::with_current(Runtime::reactor_weak).map_err(|_| TimerError::NoRuntime)?;
@@ -122,6 +298,19 @@ impl Timer {
         Ok(Self { id: None, inner })
     }
 
+    /// Create a disabled timer that stays pending and needs no runtime.
+    ///
+    /// Use this to disable a timer branch in `select!` without changing the
+    /// future's type. Awaiting it on its own will never finish.
+    ///
+    /// ```
+    /// use arctic_rt::time::Timer;
+    /// use futures::FutureExt;
+    ///
+    /// let timer = Timer::never();
+    /// assert!(!timer.will_fire());
+    /// assert!(timer.now_or_never().is_none());
+    /// ```
     pub fn never() -> Self {
         Self {
             id: None,
@@ -129,6 +318,10 @@ impl Timer {
         }
     }
 
+    /// Return whether the stored deadline equals `until` exactly.
+    ///
+    /// A disabled timer never matches. This does not check whether the
+    /// deadline has passed.
     pub fn is_same(&self, until: Instant) -> bool {
         match &self.inner {
             SleepInner::Reactor { until: t, .. } => *t == until,
@@ -137,6 +330,10 @@ impl Timer {
         }
     }
 
+    /// Return whether this timer has a deadline rather than being disabled.
+    ///
+    /// This remains `true` after the deadline passes and after completion.
+    /// Only [`Timer::never`] returns a timer for which this is `false`.
     pub fn will_fire(&self) -> bool {
         !matches!(self.inner, SleepInner::Disabled)
     }
