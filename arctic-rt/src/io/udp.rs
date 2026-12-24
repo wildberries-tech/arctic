@@ -1,3 +1,44 @@
+//! UDP sockets and per-datagram transmit options.
+//!
+//! # Echo a datagram over loopback
+//!
+//! Bind both sockets to ephemeral ports and connect each to the other so
+//! [`UdpSocket::send`] needs no destination. Each receive consumes one datagram.
+//! A length of zero is a valid empty message, not EOF.
+//!
+//! ```
+//! use arctic_rt::Result;
+//! use arctic_rt::buffer::SliceTrait;
+//! use arctic_rt::io::UdpSocket;
+//!
+//! fn main() -> Result<()> {
+//!     arctic_rt::block_on(async {
+//!         let addr = ([127, 0, 0, 1], 0).into();
+//!         let server = UdpSocket::bind(addr).await?;
+//!         let client = UdpSocket::bind(addr).await?;
+//!         server.connect(client.local_addr()?).await?;
+//!         client.connect(server.local_addr()?).await?;
+//!
+//!         let (sent, _) = client.send(b"ping".to_vec()).await?;
+//!         assert_eq!(sent?, 4);
+//!
+//!         let (received, buffer) = server.recv(vec![0; 1024]).await?;
+//!         let payload = buffer.slice(..received?)?;
+//!         let (sent, _) = server.send(payload).await?;
+//!         assert_eq!(sent?, 4);
+//!
+//!         let (received, reply) = client.recv(vec![0; 1024]).await?;
+//!         assert_eq!(reply.slice(..received?)?.as_ref(), b"ping");
+//!         Ok(())
+//!     })?
+//! }
+//! ```
+//!
+//! [`UdpSocket::recv`] reports the original datagram length even when the
+//! buffer is too small. The checked `slice` above rejects a truncated message
+//! rather than echoing a partial payload. For an unconnected socket, use
+//! [`Transmit::to`] with [`UdpSocket::send_datagram`] to specify the peer.
+
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};

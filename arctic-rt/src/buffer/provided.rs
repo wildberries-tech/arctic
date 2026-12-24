@@ -21,6 +21,7 @@
 //! then unmaps it, even if deregistration failed.
 //! Incremental registration is requested through `SharedRing`, which falls back to
 //! ordinary registration when capability probing reports no support.
+
 use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 use std::io;
@@ -64,11 +65,17 @@ fn deallocate(address: NonNull<u8>, len: usize) {
     }
 }
 
-#[derive(Debug)]
-/// A provided-buffer group managed by the runtime.
+/// A group of receive buffers that `io_uring` can select from.
 ///
-/// Applications obtain a shared handle through `crate::acquire_provided_group`.
-/// Registration and buffer accounting are internal to the runtime.
+/// The ring holds descriptors, not the received bytes. Each descriptor points
+/// to a separate allocation and identifies it within the group. A receive
+/// names the group by [`id`](Self::id). When the kernel selects a buffer,
+/// Arctic uses its ID and the completion length to build a [`ProvidedBuffer`].
+///
+/// The runtime registers the ring, adds storage on demand, and recycles
+/// released buffers. Applications access the ring through a [`SharedBufferRing`]
+/// returned by [`crate::acquire_provided_group`].
+#[derive(Debug)]
 pub struct BufferRing {
     /// Buffer group ID associated with this ring, used for SQE selection
     gid: u16,
@@ -261,6 +268,9 @@ impl BufferRing {
         self.incremental
     }
 
+    /// The group ID on this runtime's `io_uring` instance.
+    ///
+    /// [`ProvidedBuffer::idx`] identifies a buffer within this group.
     pub fn id(&self) -> u16 {
         self.gid
     }
@@ -410,6 +420,33 @@ impl ProvidedBufferPool {
     }
 }
 
+/// A shared handle to a receive buffer group on the current runtime.
+///
+/// This handle dereferences to [`BufferRing`]. Clone it to pass the same group
+/// to several receive operations on one worker. Cloning neither copies the
+/// buffers nor reserves one for each operation. The handle is local to the
+/// runtime thread and cannot be sent to another worker.
+///
+/// ```
+/// use arctic_rt::buffer::BufferRing;
+/// use arctic_rt::{Result, acquire_provided_group, block_on};
+///
+/// fn main() -> Result<()> {
+///     block_on(async {
+///         let group = acquire_provided_group(4096)?;
+///         let shared = group.clone();
+///         let ring: &BufferRing = &shared;
+///         assert_eq!(ring.id(), group.id());
+///
+///         drop(group);
+///         println!("Still using group {}", shared.id());
+///         Ok(())
+///     })?
+/// }
+/// ```
+///
+/// A live handle does not guarantee that the group has a free buffer. See
+/// [`ProvidedBuffer`] for receive examples and how to handle buffer pressure.
 #[derive(Debug, Clone)]
 pub struct SharedBufferRing(Rc<BufferRing>);
 
@@ -499,12 +536,189 @@ impl Deref for SharedBufferRing {
     }
 }
 
-/// A view of the byte range delivered by one provided-buffer completion.
+/// An owned view of the bytes received into a buffer selected by the kernel.
 ///
-/// Views, clones and split ranges hold references to the same payload allocation.
-/// Dropping the last application view recycles or releases that allocation only
-/// when the kernel no longer holds it. It is valid to drop a view while the kernel
-/// retains the remaining unused region.
+/// Call [`crate::acquire_provided_group`] to get a [`SharedBufferRing`]. Pass
+/// the group to a receive operation instead of supplying a destination buffer.
+/// When data arrives, `io_uring` selects an available buffer from the group.
+/// The resulting view covers only the bytes reported by that completion.
+///
+/// # When to use provided buffers
+///
+/// - **Many idle TCP connections.** Pending receives can share a group instead
+///   of reserving a full receive buffer for every connection. Memory demand
+///   depends more on concurrent traffic and how long you retain received data.
+/// - **Proxies and protocol parsers.** Forward a view directly or split it with
+///   [`SplitBuffer::split_off`] to process a header and body without copying.
+///   A TCP receive is a byte range, not necessarily a complete protocol frame.
+/// - **Busy sockets.** A multishot receive can deliver several buffers from
+///   one submission, reducing the need to submit a new receive for each chunk.
+///
+/// Unlike [`FixedBuffer`](crate::buffer::FixedBuffer), this mechanism registers
+/// a ring of descriptors, not the payload pages as fixed memory. It optimizes
+/// buffer selection and reuse, not page pinning. It does not make receives
+/// zero-copy. Use a fixed buffer when you need to choose the memory up front
+/// and submit an operation that uses its registration index.
+///
+/// # Echo a UDP datagram
+///
+/// [`Op::recv_provided`](crate::op::Op::recv_provided) returns a byte count
+/// and an optional view. A zero-byte completion may have no selected buffer.
+/// On TCP, zero bytes indicate EOF. On UDP, an empty datagram is valid.
+/// This example sends a known, nonempty datagram that fits in the buffer.
+///
+/// ```
+/// use arctic_rt::io::UdpSocket;
+/// use arctic_rt::io::traits::Device;
+/// use arctic_rt::op::Op;
+/// use arctic_rt::{Result, acquire_provided_group, block_on};
+///
+/// fn main() -> Result<()> {
+///     block_on(async {
+///         let addr = ([127, 0, 0, 1], 0).into();
+///         let server = UdpSocket::bind(addr).await?;
+///         let client = UdpSocket::bind(addr).await?;
+///         server.connect(client.local_addr()?).await?;
+///         client.connect(server.local_addr()?).await?;
+///
+///         let group = acquire_provided_group(2048)?;
+///         let (sent, _) = client.send(b"ping".to_vec()).await?;
+///         assert_eq!(sent?, 4);
+///
+///         let (n, selected) = Op::recv_provided(server.fd(), group).await??;
+///         let payload = selected.expect("nonempty datagram");
+///         assert_eq!(payload.len(), n);
+///         let (sent, payload) = server.send(payload).await?;
+///         assert_eq!(sent?, n);
+///         drop(payload);
+///
+///         let (received, reply) = client.recv(vec![0; 4]).await?;
+///         assert_eq!(received?, 4);
+///         assert_eq!(reply, b"ping");
+///         Ok(())
+///     })?
+/// }
+/// ```
+///
+/// # Receive multiple TCP chunks with one submission
+///
+/// [`Op::recv_multi`](crate::op::Op::recv_multi) returns a stream. This server
+/// counts bytes from one client until that submission ends. Each iteration
+/// drops its view before waiting for the next chunk.
+///
+/// ```no_run
+/// use arctic_rt::io::TcpListener;
+/// use arctic_rt::io::traits::Device;
+/// use arctic_rt::op::Op;
+/// use arctic_rt::{Result, Runtime, acquire_provided_group};
+/// use futures::StreamExt;
+///
+/// fn main() -> Result<()> {
+///     let runtime = Runtime::builder().provided_buffers_min_available(32).build()?;
+///
+///     runtime.block_on(async {
+///         let listener = TcpListener::bind(([127, 0, 0, 1], 8080).into(), 128).await?;
+///         let (stream, _) = listener.accept().await?;
+///         let group = acquire_provided_group(16 * 1024)?;
+///         let mut chunks = Op::recv_multi(stream.fd(), group, 0)?;
+///         let mut total = 0_u64;
+///
+///         while let Some(result) = chunks.next().await {
+///             let chunk = result??;
+///             total += chunk.len() as u64;
+///         }
+///
+///         println!("Received {total} bytes");
+///         Ok(())
+///     })?
+/// }
+/// ```
+///
+/// # Incremental provided buffers
+///
+/// Linux 6.12 introduced incremental buffer consumption (`IOU_PBUF_RING_INC`).
+/// Arctic probes for support and enables it automatically when registering a
+/// group. If the probe reports no support, Arctic registers an ordinary buffer
+/// ring instead. No builder option or change to the receive call is needed.
+///
+/// Normally, a short receive consumes a whole ring entry. In incremental mode,
+/// the kernel can keep the unused suffix for later receives. For example, two
+/// reads of 100 and 60 bytes can yield views of `0..100` and `100..160` in
+/// the same 4 KiB allocation. `IORING_CQE_F_BUF_MORE` tells Arctic that the
+/// kernel still holds the suffix. Each view exposes only its own bytes.
+///
+/// This works well for small, frequent TCP reads such as heartbeats, RPC
+/// requests, and telemetry records. More completions can fit in the same
+/// storage, so Arctic needs to replenish ring entries less often. The benefit
+/// is smaller when most reads fill a buffer. Keeping a small view for a long
+/// time can also delay recycling the entire allocation.
+///
+/// Incremental and multishot receives are independent. Incremental mode lets
+/// multiple completions share an allocation. Multishot mode lets one submission
+/// produce multiple completions. You can use either optimization or both.
+///
+/// ## Observe two short reads on one TCP connection
+///
+/// Send the second byte only after receiving the first so TCP cannot deliver
+/// both in one read. Acquire the group before each receive so Arctic can add
+/// storage if the first view still occupies the only ordinary buffer.
+///
+/// ```
+/// use arctic_rt::io::traits::Device;
+/// use arctic_rt::io::{TcpListener, TcpStream};
+/// use arctic_rt::op::Op;
+/// use arctic_rt::{Result, acquire_provided_group, block_on};
+///
+/// fn main() -> Result<()> {
+///     block_on(async {
+///         let listener = TcpListener::bind(([127, 0, 0, 1], 0).into(), 16).await?;
+///         let client = TcpStream::connect(listener.local_addr()?).await?;
+///         let (server, _) = listener.accept().await?;
+///         let mut views = Vec::new();
+///
+///         for byte in [b'A', b'B'] {
+///             let (sent, _) = Op::send(client.fd(), vec![byte], libc::MSG_NOSIGNAL).await?;
+///             assert_eq!(sent?, 1);
+///
+///             let group = acquire_provided_group(4096)?;
+///             let (n, selected) = Op::recv_provided(server.fd(), group).await??;
+///             assert_eq!(n, 1);
+///             views.push(selected.expect("one byte received"));
+///         }
+///
+///         let first = &views[0];
+///         let second = &views[1];
+///         assert_eq!(first.as_ref(), b"A");
+///         assert_eq!(second.as_ref(), b"B");
+///
+///         if first.ring().id() == second.ring().id() && first.idx() == second.idx() {
+///             println!("Both reads used different ranges of the same buffer");
+///         }
+///
+///         Ok(())
+///     })?
+/// }
+/// ```
+///
+/// Both views remain live during the comparison. Once a view is dropped, its
+/// ID can be recycled, so matching IDs alone would not prove incremental use.
+/// Correctness must not depend on the kernel selecting the same buffer twice.
+///
+/// # Recycling and buffer pressure
+///
+/// You can drop a view while the kernel still holds the unused suffix. Arctic
+/// recycles or frees the allocation only after the kernel and all application
+/// views release it.
+///
+/// [`Builder::provided_buffers_min_available`](crate::Builder::provided_buffers_min_available)
+/// controls recycling, not preallocation. When fewer than the configured number
+/// of buffers are available, Arctic returns a released buffer to the ring.
+/// Otherwise it frees the allocation. The default threshold is 128.
+///
+/// If the kernel cannot select a buffer, a receive can fail with `ENOBUFS`.
+/// Bound queues of pending views and release processed data promptly. If a
+/// multishot receive ends because the group ran dry, acquire a group with
+/// available storage and submit a new receive.
 #[derive(Debug)]
 pub struct ProvidedBuffer {
     /// Index of the buffer within its group.
@@ -521,11 +735,13 @@ pub struct ProvidedBuffer {
 }
 
 impl ProvidedBuffer {
+    /// The buffer ID within this group. Incremental views can share an ID.
     #[inline]
     pub fn idx(&self) -> u16 {
         self.bid
     }
 
+    /// The group from which the kernel selected this buffer.
     #[inline]
     pub fn ring(&self) -> &SharedBufferRing {
         &self.ring

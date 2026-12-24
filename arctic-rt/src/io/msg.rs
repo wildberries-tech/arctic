@@ -1,3 +1,39 @@
+//! Socket messages with owned buffers, an optional peer address, and ancillary data.
+//!
+//! # Send two buffers as one UDP datagram
+//!
+//! Set the destination on the message instead of connecting the sender.
+//! [`UdpSocket::send_msg`](crate::io::UdpSocket::send_msg) returns the message
+//! so you can recover both buffers after the send.
+//!
+//! ```
+//! use arctic_rt::Result;
+//! use arctic_rt::io::UdpSocket;
+//! use arctic_rt::io::msg::MsgHdr;
+//!
+//! fn main() -> Result<()> {
+//!     arctic_rt::block_on(async {
+//!         let addr = ([127, 0, 0, 1], 0).into();
+//!         let sender = UdpSocket::bind(addr).await?;
+//!         let receiver = UdpSocket::bind(addr).await?;
+//!
+//!         let mut message = MsgHdr::new();
+//!         message.set_addr(Some(receiver.local_addr()?));
+//!         message.add_buffer(b"id: ".to_vec());
+//!         message.add_buffer(b"123".to_vec());
+//!
+//!         let (sent, mut message) = sender.send_msg(message, 0, 0).await?;
+//!         assert_eq!(sent?, 7);
+//!         assert_eq!(message.take_buffers().len(), 3);
+//!
+//!         let (received, bytes) = receiver.recv(vec![0; 7]).await?;
+//!         assert_eq!(received?, 7);
+//!         assert_eq!(bytes, b"id: 123");
+//!         Ok(())
+//!     })?
+//! }
+//! ```
+
 use std::{net::SocketAddr, pin::Pin, ptr};
 
 use socket2::{SockAddr, SockAddrStorage};

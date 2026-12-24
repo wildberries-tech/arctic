@@ -550,7 +550,8 @@ impl Builder {
     ///
     /// Fixed buffers are disabled by default. Building fails if either argument
     /// is zero or `buffer_size` exceeds 1 GiB. Registration alone does not make
-    /// all I/O operations zero-copy.
+    /// all I/O operations zero-copy. See [`FixedBuffer`] for sizing guidance
+    /// and examples of acquiring and reusing registered buffers.
     pub fn fixed_buffers(mut self, count: usize, buffer_size: usize) -> Self {
         self.fixed_buffers = Some(FixedBuffers { count, buffer_size });
         self
@@ -560,7 +561,8 @@ impl Builder {
     ///
     /// Defaults to 128. After application and kernel references are released,
     /// payloads are recycled while availability is below this threshold and
-    /// otherwise freed. This does not preallocate buffers.
+    /// otherwise freed. This does not preallocate buffers. See
+    /// [`ProvidedBuffer`](crate::buffer::ProvidedBuffer) for receive examples.
     pub fn provided_buffers_min_available(mut self, count: u16) -> Self {
         self.provided_buffers_min_available = count;
         self

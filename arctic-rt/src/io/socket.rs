@@ -1,3 +1,29 @@
+//! Low-level IP sockets for configuring options before binding or connecting.
+//!
+//! # Bind a TCP listener with address reuse enabled
+//!
+//! [`Socket::build_tcp`] uses the address to select the IP family but does not
+//! bind the socket. Set `SO_REUSEADDR` before the synchronous bind call, then
+//! query the port assigned by the OS through [`SocketDevice::local_addr`].
+//!
+//! ```
+//! use arctic_rt::Result;
+//! use arctic_rt::io::socket::Socket;
+//! use arctic_rt::io::traits::SocketDevice;
+//!
+//! fn main() -> Result<()> {
+//!     arctic_rt::block_on(async {
+//!         let addr = ([127, 0, 0, 1], 0).into();
+//!         let socket = Socket::build_tcp(addr).await?;
+//!         socket.set_option(libc::SOL_SOCKET, libc::SO_REUSEADDR, 1, 0).await?;
+//!         socket.bind_blocking(addr)?;
+//!         socket.listen(128).await?;
+//!         assert_ne!(socket.local_addr()?.port(), 0);
+//!         Ok(())
+//!     })?
+//! }
+//! ```
+
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;

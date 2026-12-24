@@ -1,3 +1,47 @@
+//! Unix domain stream sockets addressed by filesystem paths.
+//!
+//! # Echo single-byte commands
+//!
+//! Run the server in a private directory and connect with `nc -U ./echo.sock`.
+//! Use a dedicated path. [`UnixSocket::bind`] unlinks any existing entry at
+//! that path, and dropping the listener unlinks the path again.
+//!
+//! ```no_run
+//! use arctic_rt::Result;
+//! use arctic_rt::io::traits::Device;
+//! use arctic_rt::io::unix_socket::UnixSocket;
+//! use arctic_rt::op::Op;
+//!
+//! fn main() -> Result<()> {
+//!     arctic_rt::block_on(async {
+//!         let listener = UnixSocket::build("./echo.sock").await?;
+//!         listener.bind().await?;
+//!         listener.listen(16).await?;
+//!         let (peer, _) = listener.accept().await?;
+//!         let mut byte = vec![0; 1];
+//!
+//!         loop {
+//!             let (received, command) = Op::recv(peer.fd(), byte, 0).await?;
+//!
+//!             if received? == 0 {
+//!                 return Ok(());
+//!             }
+//!
+//!             let (sent, returned) = Op::send(peer.fd(), command, libc::MSG_NOSIGNAL).await?;
+//!
+//!             if sent? == 0 {
+//!                 return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+//!             }
+//!
+//!             byte = returned;
+//!         }
+//!     })?
+//! }
+//! ```
+//!
+//! For larger payloads, use the buffered receive and partial-send loop from
+//! the [TCP example](crate::io::tcp). Both stream types implement [`Device`].
+
 use std::ffi::CString;
 use std::io;
 use std::os::fd::AsRawFd;

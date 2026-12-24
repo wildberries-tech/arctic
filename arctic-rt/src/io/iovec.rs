@@ -1,3 +1,27 @@
+//! Owned buffer lists for scatter/gather I/O.
+//!
+//! Keep a header and body in separate allocations and pass them to a
+//! [`MsgHdr`](crate::io::msg::MsgHdr) in wire order. [`IOVecs::len`] counts
+//! buffers, not bytes.
+//!
+//! ```
+//! use arctic_rt::io::iovec::IOVecs;
+//! use arctic_rt::io::msg::MsgHdr;
+//!
+//! let mut parts = IOVecs::with_capacity(2);
+//! parts.add_buffer(b"id: ".to_vec());
+//! parts.add_buffer(b"123".to_vec());
+//!
+//! let mut message = MsgHdr::new();
+//! message.set_iovecs(parts);
+//! assert_eq!(message.len(), 2);
+//!
+//! let mut parts = message.take_iovecs();
+//! let buffers = parts.take_buffers();
+//! assert_eq!(buffers[1], b"123");
+//! assert!(parts.is_empty());
+//! ```
+
 use crate::buffer::BufferView;
 
 #[derive(Debug)]
