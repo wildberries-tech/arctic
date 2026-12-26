@@ -1,0 +1,52 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    container: rust:1-trixie
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup component add rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    container: rust:1-trixie
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup component add clippy
+      - run: cargo clippy --workspace --tests -- --deny warnings -D clippy::or_fun_call
+
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1-trixie
+      # Стандартный профиль Docker блокирует системные вызовы io_uring.
+      options: --security-opt seccomp=unconfined
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test -q --workspace --all-features --no-fail-fast
+
+  loom:
+    runs-on: ubuntu-latest
+    container: rust:1-trixie
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test -q -p arctic-rt --lib --release -- --nocapture
+        env:
+          RUSTFLAGS: --cfg loom
+          RUST_BACKTRACE: 1
+
+  audit:
+    runs-on: ubuntu-latest
+    container: rust:1-trixie
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo generate-lockfile
+      - run: cargo audit
