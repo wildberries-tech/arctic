@@ -30,7 +30,6 @@ tracing = "0.1.44"
 arctic-macros = { workspace = true }
 
 [dev-dependencies]
-benchmarking = "0.4.15"
 criterion = { version = "0.8.2", features = ["async", "async_tokio"] }
 test-case = "3.4.0"
 test-log = { version = "0.2.21", default-features = false, features = [
@@ -46,6 +45,7 @@ smol = "2"
 tokio-uring = "0.5"
 compio = { version = "=0.19.2", default-features = false, features = [
     "runtime",
+    "time",
     "io-uring",
     "net",
 ] }
