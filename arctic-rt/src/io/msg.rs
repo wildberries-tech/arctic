@@ -24,7 +24,7 @@
 //!
 //!         let (sent, mut message) = sender.send_msg(message, 0, 0).await?;
 //!         assert_eq!(sent?, 7);
-//!         assert_eq!(message.take_buffers().len(), 3);
+//!         assert_eq!(message.take_buffers().len(), 2);
 //!
 //!         let (received, bytes) = receiver.recv(vec![0; 7]).await?;
 //!         assert_eq!(received?, 7);

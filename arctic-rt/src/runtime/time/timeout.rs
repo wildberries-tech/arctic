@@ -6,7 +6,7 @@ use std::{
 
 use pin_project_lite::pin_project;
 
-use crate::{time::Timer, Result};
+use crate::{Result, time::Timer};
 
 /// Adds time limits to all futures.
 ///
