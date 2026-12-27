@@ -1,0 +1,25 @@
+[machines.client]
+role = "loadgen"
+ssh = "bench@client.example.org"
+
+[machines.echo]
+role = "server"
+ssh = "bench@server.example.org"
+ssh_port = 22
+# identity_file = "/home/me/.ssh/bench"
+ip = "10.0.0.2"
+
+[machines.backend]
+role = "upstream"
+ssh = "bench@backend.example.org"
+ip = "10.0.0.3"
+
+[[runs]]
+scenario = "tcp_echo"
+server = "echo"
+loadgen = "client"
+port = 9000
+connections = 8
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+payload_bytes = [4096, 8192, 16384]
+requests_per_connection = 10000

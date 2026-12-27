@@ -1,0 +1,217 @@
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use net_benches::Runtime;
+use plotters::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tinytemplate::TinyTemplate;
+
+use crate::scenario::{Config, Plan};
+
+#[derive(Debug, Deserialize)]
+pub struct Metrics {
+    requests_per_s: f64,
+    payload_bytes_per_s_each_way: f64,
+    mean_rtt_us: f64,
+    max_rtt_us: f64,
+}
+
+impl Metrics {
+    pub fn read(reports: &Value) -> Result<Self> {
+        let driver = reports
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["role"] == "loadgen"));
+
+        let driver = driver.context("missing loadgen report")?;
+        Ok(Self::deserialize(&driver["metrics"])?)
+    }
+
+    fn values(&self) -> [f64; 4] {
+        [
+            self.requests_per_s,
+            self.payload_bytes_per_s_each_way / 1048576.,
+            self.mean_rtt_us,
+            self.max_rtt_us,
+        ]
+    }
+}
+
+#[derive(Debug)]
+pub struct Measurement {
+    pub file: String,
+    pub result: Result<Metrics, String>,
+}
+
+fn color(runtime: Runtime) -> RGBColor {
+    match runtime {
+        Runtime::Arctic => RGBColor(0, 124, 133),
+        Runtime::Tokio => RGBColor(101, 83, 181),
+        Runtime::TokioUring => RGBColor(191, 138, 15),
+        Runtime::Compio => RGBColor(210, 83, 24),
+        Runtime::Glommio => RGBColor(186, 53, 117),
+        Runtime::Monoio => RGBColor(49, 148, 215),
+        Runtime::Smol => RGBColor(95, 112, 130),
+    }
+}
+
+fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
+    let value = |row: &Measurement| row.result.as_ref().ok().map(|m| m.values()[column]);
+
+    let max = rows
+        .iter()
+        .filter_map(|(_, row)| value(row))
+        .fold(0., f64::max);
+
+    let mut svg = String::new();
+
+    {
+        let size = (470, rows.len() as u32 * 32 + 8);
+        let area = SVGBackend::with_string(&mut svg, size).into_drawing_area();
+        let text = TextStyle::from(("sans-serif", 14).into_font()).color(&RGBColor(38, 56, 76));
+
+        for (index, (plan, row)) in rows.iter().enumerate() {
+            let y = 8 + index as i32 * 32;
+            let name = serde_json::to_value(plan.runtime)?;
+            let name = name.as_str().context("invalid runtime name")?;
+            area.draw_text(name, &text, (4, y + 3))?;
+
+            if let Some(n) = value(row) {
+                let width = (260. * n / max.max(f64::EPSILON)).round() as i32;
+
+                let bar = Rectangle::new(
+                    [(100, y), (100 + width, y + 20)],
+                    color(plan.runtime).filled(),
+                );
+
+                area.draw(&bar)?;
+                area.draw_text(&format!("{n:.2}"), &text, (108 + width, y + 3))?;
+            } else {
+                area.draw_text("Failed", &text, (108, y + 3))?;
+            }
+        }
+
+        area.present()?;
+    }
+
+    Ok(svg)
+}
+
+pub fn write(
+    dir: &Path,
+    config: &Config,
+    plans: &[Plan<'_>],
+    results: &[Measurement],
+) -> Result<()> {
+    let page = render(config, plans, results)?;
+    let path = dir.join("index.html");
+    fs::write(&path, page)?;
+    eprintln!("HTML report: {}", path.display());
+    Ok(())
+}
+
+fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Result<String> {
+    let rows: Vec<_> = plans.iter().zip(results).collect();
+
+    let groups =
+        rows.chunk_by(|(a, _), (b, _)| a.run == b.run && a.payload_bytes == b.payload_bytes);
+
+    let mut sections = Vec::new();
+
+    let titles = [
+        "Requests/s ↑",
+        "MiB/s per direction ↑",
+        "Mean RTT (µs) ↓",
+        "Max RTT (µs) ↓",
+    ];
+
+    for group in groups {
+        let (plan, _) = group[0];
+        let mut plots = Vec::new();
+        let mut data = Vec::new();
+
+        for (i, title) in titles.iter().enumerate() {
+            plots.push(json!({"title": title, "svg": chart(group, i)?}));
+        }
+
+        for (plan, row) in group {
+            let values = row
+                .result
+                .as_ref()
+                .ok()
+                .map(|m| m.values().map(|v| format!("{v:.2}")));
+
+            data.push(json!({
+                "runtime": plan.runtime,
+                "file": row.file,
+                "values": values,
+                "error": row.result.as_ref().err(),
+            }));
+        }
+
+        let bytes = plan.payload_bytes;
+
+        let size = if bytes.is_multiple_of(1024) {
+            format!("{} KiB", bytes / 1024)
+        } else {
+            format!("{bytes} B")
+        };
+
+        sections.push(json!({
+            "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
+            "plots": plots, "rows": data,
+        }));
+    }
+
+    let mut template = TinyTemplate::new();
+    template.add_template("index", include_str!("index.html.tt"))?;
+    let context = json!({"sections": sections, "css": include_str!("style.css"), "titles": titles});
+    Ok(template.render("index", &context)?)
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_measurements_stay_in_their_run() -> Result<()> {
+        let input = include_str!("../example.toml");
+        let (machines, run) = input.split_once("[[runs]]").context("missing sample run")?;
+
+        let run = run
+            .lines()
+            .filter(|line| !line.starts_with("runtimes"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let run = run.replace("[4096, 8192, 16384]", "4096");
+        let entry = format!("[[runs]]\n{run}\nruntimes = [\"tokio\"]\n");
+        let config: Config = toml::from_str(&format!("{machines}{entry}{entry}"))?;
+        let plans = config.plans()?;
+
+        let results = [
+            Measurement {
+                file: "001.json".into(),
+                result: Err("<failed>".into()),
+            },
+            Measurement {
+                file: "002.json".into(),
+                result: Ok(Metrics {
+                    requests_per_s: 1234.,
+                    payload_bytes_per_s_each_way: 1048576.,
+                    mean_rtt_us: 8.,
+                    max_rtt_us: 16.,
+                }),
+            },
+        ];
+
+        let page = render(&config, &plans, &results)?;
+        assert_eq!(page.matches("<section>").count(), 2);
+        assert!(page.contains("&lt;failed&gt;"));
+        assert!(page.contains("1234.00"));
+        Ok(())
+    }
+}

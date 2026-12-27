@@ -1,0 +1,93 @@
+//! Each server runs one task per connection. The generator uses one OS thread per persistent
+//! TCP connection (`connections`: 1–1024) with TCP_NODELAY and one outstanding request per connection.
+//! It checks every response against the request (`payload_bytes`: 1–1048576) and issues
+//! `requests_per_connection` requests on each connection. Connect and blocking socket I/O have
+//! 10-second timeouts.
+//!
+//! Connection setup and thread creation are outside the measured interval.
+//! Throughput includes response validation. RTT is measured on the generator from the start
+//! of the write through the complete read, before validation. `payload_bytes_per_s_each_way`
+//! counts payload in **one** direction, excluding headers. The server reports accepted connections.
+//! No clock synchronization is needed.
+
+#![cfg(feature = "workers")]
+
+use std::fs::{self, Permissions};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+#[test]
+fn loopback_run() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("net-benches-test-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+
+    let scripts = [
+        (
+            "cargo",
+            r#"#!/bin/sh
+printf '{"target":{"name":"tcp-echo-server"},"executable":"%s"}\n' "$SERVER"
+printf '{"target":{"name":"tcp-echo-loadgen"},"executable":"%s"}\n' "$LOADGEN"
+"#,
+        ),
+        (
+            "ssh",
+            r#"#!/bin/sh
+while [ "$#" -gt 1 ]; do shift; done
+exec sh -c "$1"
+"#,
+        ),
+    ];
+
+    for (name, script) in scripts {
+        let file = dir.join(name);
+        fs::write(&file, script)?;
+        fs::set_permissions(file, Permissions::from_mode(0o700))?;
+    }
+
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+
+    let config = include_str!("../example.toml")
+        .replace("10.0.0.2", "127.0.0.1")
+        .replace("9000", &port.to_string())
+        .replace("= 10000", "= 10");
+
+    fs::write(dir.join("test.toml"), config)?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
+        .current_dir(&dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("SERVER", env!("CARGO_BIN_EXE_tcp-echo-server"))
+        .env("LOADGEN", env!("CARGO_BIN_EXE_tcp-echo-loadgen"))
+        .args(["test.toml", "reports"])
+        .output()?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+
+    let reports = fs::read_dir(dir.join("reports"))?
+        .next()
+        .context("missing run directory")??
+        .path();
+
+    let html = fs::read_to_string(reports.join("index.html"))?;
+    assert_eq!(html.matches("<svg").count(), 12);
+    assert_eq!(html.matches("<section>").count(), 3);
+
+    for i in 0..21 {
+        let file = format!("{:03}.json", i + 1);
+        let saved = fs::read(reports.join(&file))?;
+        let report: Value = serde_json::from_slice(&saved)?;
+        let expected_size = [4096, 8192, 16384][i / 7];
+        assert!(html.contains(&file));
+        assert_eq!(report["driver_parameters"]["payload_bytes"], expected_size);
+        assert_eq!(report["reports"][0]["metrics"]["requests"], 80);
+        assert_eq!(report["reports"][1]["metrics"]["accepted"], 8);
+    }
+
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

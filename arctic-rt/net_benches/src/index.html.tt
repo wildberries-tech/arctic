@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arctic · TCP echo comparison</title>
+  <style>{css | unescaped}</style>
+</head>
+<body>
+  <header>
+    <h1>TCP echo · runtime comparison</h1>
+    <p>Matched profile · single-threaded executors · TCP_NODELAY · one outstanding request per connection</p>
+    <p>↑ Higher is better · ↓ Lower is better · Each chart starts at zero and scales independently.</p>
+  </header>
+  {{ for section in sections }}
+  <section>
+    <h2>Run {section.number} · {section.size}</h2>
+    <p>{section.run.loadgen} → {section.run.server} · {section.run.connections} connections × {section.run.requests_per_connection} requests</p>
+    <div class="charts">
+      {{ for plot in section.plots }}
+      <figure><figcaption>{plot.title}</figcaption>{plot.svg | unescaped}</figure>
+      {{ endfor }}
+    </div>
+    <div class="table">
+      <table>
+        <thead><tr><th>Runtime / JSON</th>{{ for title in titles }}<th>{title}</th>{{ endfor }}</tr></thead>
+        <tbody>
+        {{ for row in section.rows }}
+          <tr><th><a href="{row.file}">{row.runtime}</a></th>
+            {{ if row.error }}<td class="error" colspan="4">{row.error}</td>
+            {{ else }}{{ for cell in row.values }}<td>{cell}</td>{{ endfor }}{{ endif }}
+          </tr>
+        {{ endfor }}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{ endfor }}
+</body>
+</html>
