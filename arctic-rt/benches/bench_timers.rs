@@ -48,7 +48,8 @@ const RUNS: usize = 5;
 
 fn main() {
     if let Ok(name) = std::env::var("ARCTIC_TIMER_BENCH_CHILD") {
-        return dispatch(&name);
+        dispatch(&name);
+        return metrics::save(&name);
     }
 
     Profile::from_env().describe();
@@ -276,13 +277,5 @@ async fn accuracy<F: Future>(name: &str, timer: &impl Fn(Instant) -> F, ms: u64)
     }
 
     errors.sort_unstable();
-
-    println!(
-        "{name:<12} accuracy/{ms}ms  error (µs): min={:.2} median={:.2} max={:.2} early={}/{}",
-        errors[0] as f64 / 1000.,
-        (errors[4] + errors[5]) as f64 / 2000.,
-        errors[9] as f64 / 1000.,
-        errors.iter().filter(|&&e| e < 0).count(),
-        errors.len()
-    );
+    metrics::accuracy(name, ms, &errors);
 }

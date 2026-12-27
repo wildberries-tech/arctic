@@ -40,7 +40,8 @@ const RUNS: usize = 5;
 
 fn main() {
     if let Ok(name) = std::env::var("ARCTIC_NOP_BENCH_CHILD") {
-        return dispatch(&name);
+        dispatch(&name);
+        return metrics::save(&name);
     }
 
     Profile::from_env().describe();

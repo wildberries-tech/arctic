@@ -13,7 +13,8 @@ const RUNTIMES: &str = "arctic,tokio,tokio-uring,compio,glommio,monoio,smol";
 
 fn main() {
     if let Ok(name) = std::env::var("ARCTIC_TASK_BENCH_CHILD") {
-        return dispatch(&name);
+        dispatch(&name);
+        return metrics::save(&name);
     }
 
     Profile::from_env().describe();

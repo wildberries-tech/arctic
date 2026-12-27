@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arctic · Runtime benchmarks</title>
+  <style>{css | unescaped}</style>
+</head>
+<body id="top">
+<header><div class="wrap">
+  <p class="eyebrow">ARCTIC / RUNTIME BENCHMARKS</p>
+  <h1>Runtime comparison</h1>
+  <p>{count} measurements · {charts} charts · Result files: {oldest} — {latest} UTC</p>
+</div></header>
+<main class="wrap">
+  <section class="machine">
+    <h2>Report host</h2>
+    <dl>{{ for item in system }}<div><dt>{item.name}</dt><dd>{item.value}</dd></div>{{ endfor }}</dl>
+  </section>
+  <nav aria-label="Jump to scenario">{{ for group in groups }}<a href="#group-{@index}">{group.suite} / {group.profile}</a>{{ endfor }}</nav>
+  <aside>
+    <strong>Reading the charts</strong> · Lower time (ns/op) and higher throughput (Mops/s, millions of operations per second) are better. For signed timer errors, closer to zero is better; negative values mean early wake-ups. Each chart has its own scale.
+    <p>Criterion: typical estimate and confidence bounds divided by elements per iteration. Other suites: median batch time per operation and a separate memory pass. Peak Δ is per batch. Expand a table for exact values and links to local Criterion reports.</p>
+  </aside>
+  {{ for group in groups }}
+  <section id="group-{@index}">
+    <div class="title"><h2>{group.suite}</h2><span>{group.profile}</span><a href="#top">Top ↑</a></div>
+      {{ for card in group.cards }}
+      <article>
+        <h3>{card.title}</h3>
+        {{ if card.legend }}
+        <div class="legend">
+          {{ for series in card.legend }}<span style="--series: {series.color}">{series.name}</span>{{ endfor }}
+        </div>
+        {{ endif }}
+        <div class="grid">
+          {{ for plot in card.plots }}
+          <div class="chart" role="img" aria-label="{card.title} · {plot.unit}">
+            <small>{plot.unit}</small>
+            {plot.svg | unescaped}
+          </div>
+          {{ endfor }}
+        </div>
+        <details>
+          <summary>Measurements</summary>
+          <div class="scroll"><table>
+            <thead><tr>{{ if card.axis }}<th>{card.axis}</th>{{ endif }}<th>Runtime</th>{{ for col in card.columns }}<th>{col}</th>{{ endfor }}</tr></thead>
+            <tbody>{{ for row in card.rows }}<tr>
+              {{ if card.axis }}<td>{row.parameter}</td>{{ endif }}
+              <th scope="row">{{ if row.link }}<a href="{row.link}">{row.name}</a>{{ else }}{row.name}{{ endif }}</th>
+              {{ for cell in row.cells }}<td>{cell}</td>{{ endfor }}
+            </tr>{{ endfor }}</tbody>
+          </table></div>
+        </details>
+      </article>
+      {{ endfor }}
+  </section>
+  {{ endfor }}
+</main>
+</body>
+</html>

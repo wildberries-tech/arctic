@@ -1,5 +1,11 @@
+#[path = "results.rs"]
+mod results;
+
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::fs;
+
+use results::{Batch, Metric, ResultRow, criterion_home};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Default)]
@@ -104,10 +110,72 @@ impl Measurement {
     }
 }
 
+thread_local! {
+    static ROWS: RefCell<Vec<ResultRow>> = const { RefCell::new(Vec::new()) };
+}
+
+// Publish only completed runs. Keep file I/O outside the executor and measured batches.
+pub fn save(name: &str) {
+    let batch = Batch {
+        suite: env!("CARGO_CRATE_NAME").into(),
+        profile: crate::profile::Profile::from_env().name().into(),
+        runtime: name.into(),
+        results: ROWS.with(RefCell::take),
+    };
+
+    let dir = criterion_home()
+        .join("arctic-data")
+        .join(&batch.profile)
+        .join(&batch.suite);
+
+    fs::create_dir_all(&dir).expect("create benchmark data directory");
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec_pretty(&batch).unwrap()).expect("write benchmark results");
+    fs::rename(tmp, dir.join(format!("{name}.json"))).expect("publish benchmark results");
+}
+
+#[allow(dead_code)] // Only the timer benchmark records signed errors.
+pub fn accuracy(name: &str, ms: u64, errors: &[i128; 10]) {
+    let median_us = (errors[4] + errors[5]) as f64 / 2000.;
+    let min_us = errors[0] as f64 / 1000.;
+    let max_us = errors[9] as f64 / 1000.;
+    let early = errors.iter().filter(|&&e| e < 0).count();
+    let samples = errors.len();
+
+    println!(
+        "{name:<12} accuracy/{ms}ms  error (µs): min={min_us:.2} median={median_us:.2} max={max_us:.2} early={early}/{samples}"
+    );
+
+    ROWS.with_borrow_mut(|rows| {
+        rows.push(ResultRow {
+            scenario: format!("accuracy/{ms}ms"),
+            metric: Metric::Accuracy {
+                median_us,
+                min_us,
+                max_us,
+                early,
+                samples,
+            },
+        })
+    });
+}
+
 pub fn print(name: &str, scenario: &str, ops: usize, elapsed: Duration, memory: Sample) {
     let heap = memory.heap;
     let ops = ops as f64;
     let ns = elapsed.as_secs_f64() * 1e9 / ops;
+
+    ROWS.with_borrow_mut(|rows| {
+        rows.push(ResultRow {
+            scenario: scenario.into(),
+            metric: Metric::Timing {
+                ns,
+                allocs: heap.calls as f64 / ops,
+                bytes: heap.bytes as f64 / ops,
+                peak: heap.peak,
+            },
+        })
+    });
 
     println!(
         "{name:<12} {scenario:<15} {ns:>10.2} {:>14.0} {:>12.4} {:>12.2} {:>12}",
