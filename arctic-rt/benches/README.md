@@ -5,7 +5,7 @@ If you run in a container, make sure its security policy allows `io_uring` syste
 
 ## Quick start
 
-Run all five suites, then build the HTML comparison report:
+Run all four suites, then build the HTML comparison report:
 
 ```sh
 cargo bench -p arctic-rt
@@ -20,19 +20,29 @@ time without repeating the measurements.
 
 | Command | Scenarios |
 | --- | --- |
-| `cargo bench -p arctic-rt --bench tasks` | Spawn, spawn + join, yield, wakeup, ping-pong, cancellation and Arctic scoped cancellation |
+| `cargo bench -p arctic-rt --bench tasks` | Spawn, spawn + join, yield, wakeup, ping-pong and cancellation |
 | `cargo bench -p arctic-rt --bench bench_timers` | Create and cancel 1k–1M timers, expire 10k at once, check accuracy at 1 ms, 10 ms, 100 ms and 1 s |
 | `cargo bench -p arctic-rt --bench nop` | One million `io_uring` NOPs across 1, 10, 100 or 1,000 tasks |
-| `cargo bench -p arctic-rt --bench multi_task` | Criterion: spawn + join and yield at different task counts |
-| `cargo bench -p arctic-rt --bench compare` | Criterion: two-task handoff and TCP echo over loopback |
+| `cargo bench -p arctic-rt --bench compare` | TCP echo over loopback (Criterion) |
 
-Only `compare` uses the network. To run both Criterion suites without TCP,
-filter `compare` to the handoff scenario:
+To run all microbenchmarks without TCP:
 
 ```sh
-cargo bench -p arctic-rt --bench multi_task
-cargo bench -p arctic-rt --bench compare -- handoff
+cargo bench -p arctic-rt --bench tasks --bench bench_timers --bench nop
 ```
+
+`tasks` measures `spawn`, `spawn_join`, `yield`, `wakeup` and `cancellation`
+at 1, 32, 256, 1,024 and 10,000 concurrent tasks. Yield counts individual
+self-wakes across all workers, not batches. Wakeup includes joining parked workers.
+
+The `cancellation` charts compare `Abortable` cancellation plus join on all
+runtimes with an additional `arctic-scoped` series: synchronous handle drop
+for parked `spawn_scoped` tasks, without a separate join.
+
+`ping_pong_waker` and `ping_pong_channel` each measure 4,096 round trips between
+two tasks after one warmup exchange, using local wakers or bounded `futures`
+MPSC channels respectively. Task results use the median of 31 timed batches
+after five warmups, with a separate allocation pass.
 
 ## Select runtimes and profiles
 
@@ -43,7 +53,7 @@ By default, each suite runs all the runtimes it supports.
 | --- | --- |
 | `tasks`, `bench_timers` | `arctic`, `tokio`, `tokio-uring`, `compio`, `glommio`, `monoio`, `smol` |
 | `nop` | `arctic`, `tokio-uring`, `compio`, `glommio` |
-| `multi_task`, `compare` | `arctic`, `compio`, `tokio` |
+| `compare` | `arctic`, `compio`, `tokio` |
 
 For `bench_timers`, `arctic` runs all three timer backends. Use `arctic-uring`,
 `arctic-btree` or `arctic-wheel` to select individual backends.
@@ -63,12 +73,41 @@ All suites use the [shared runtime profile](support/profile.rs):
 - `defaults`: keep the runtime's own ring and scheduler settings while retaining
   the selected driver and timer backend.
 
+## Compare both profiles
+
+The report shows settings for both profiles, but charts only for saved results.
+If you ran the quick start, `matched` is already available. Add the other profile
+and rebuild the report in the same results directory:
+
+```sh
+RUNTIME_BENCH_PROFILE=defaults cargo bench -p arctic-rt
+cargo bench -p arctic-rt --bench bench_report
+```
+
+For a shorter comparison, select the same suite for each profile:
+
+```sh
+RUNTIME_BENCH_PROFILE=matched cargo bench -p arctic-rt --bench tasks
+RUNTIME_BENCH_PROFILE=defaults cargo bench -p arctic-rt --bench tasks
+cargo bench -p arctic-rt --bench bench_report
+```
+
+`RUNTIME_BENCH_PROFILE` selects the settings for a measurement run. Setting it
+only on `bench_report` does not create new results or filter existing ones.
+
+The settings table describes the current builders, not historical metadata.
+After updating drivers, verify the main ring sizes and flags for each profile
+with `strace -f -e io_uring_setup`. Use a separate results directory for traced
+runs so their timings do not replace the measurements used for comparison.
+
 ## Build an isolated report
 
 The [report generator](support/bench_report/main.rs) reads Criterion's latest
-`new/` estimates and the JSON files written by `tasks`, `nop` and `bench_timers`
+TCP echo `new/` estimates and the JSON files written by `tasks`, `nop` and `bench_timers`
 under `arctic-data/`. It groups profiles and suites separately. A filtered run
 only refreshes the selected results; older results remain in the report.
+After upgrading, rerun `tasks` to replace the old fixed-size measurements.
+The report ignores legacy task results, including the retired Criterion groups.
 
 To compare just two runtimes without mixing in cached results, use a fresh
 absolute `CRITERION_HOME` for both measurement and rendering:

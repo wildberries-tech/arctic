@@ -8,6 +8,7 @@ use super::{Result, Row};
 pub fn color(runtime: &str) -> RGBColor {
     match runtime {
         "arctic" | "arctic-uring" => RGBColor(0, 124, 133),
+        "arctic-scoped" => RGBColor(61, 147, 55),
         "arctic-btree" => RGBColor(61, 147, 55),
         "arctic-wheel" => RGBColor(26, 69, 120),
         "tokio" => RGBColor(101, 83, 181),

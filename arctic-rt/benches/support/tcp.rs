@@ -2,7 +2,7 @@ use std::future::Future;
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use super::{BenchRuntime, Profile, StartGate, for_each_runtime};
+use super::{Arctic, BenchRuntime, Compio, Profile, StartGate, Tokio};
 use criterion::{BenchmarkGroup, BenchmarkId, Criterion, Throughput, measurement::WallTime};
 
 const SIZES: &[usize] = &[64, 1024, 16 * 1024];
@@ -124,13 +124,24 @@ fn pairs(count: usize) -> Vec<(TcpStream, TcpStream)> {
 }
 
 pub fn bench(c: &mut Criterion) {
-    let profile = Profile::from_env().name();
-    let mut group = c.benchmark_group(format!("tcp_echo/{profile}"));
-    for_each_runtime!(tcp_benches, &mut group);
+    let profile = Profile::from_env();
+    let mut group = c.benchmark_group(format!("tcp_echo/{}", profile.name()));
+    let names =
+        std::env::var("RUNTIME_BENCH_RUNTIMES").unwrap_or_else(|_| "arctic,compio,tokio".into());
+    let mut seen = std::collections::HashSet::new();
+    for name in names.split(',').map(str::trim) {
+        assert!(seen.insert(name), "duplicate runtime: {name}");
+        match name {
+            "arctic" => tcp_benches(&mut group, &Arctic::new(profile)),
+            "compio" => tcp_benches(&mut group, &Compio::new(profile)),
+            "tokio" => tcp_benches(&mut group, &Tokio::new(profile)),
+            _ => panic!("unknown runtime {name:?}; expected arctic,compio,tokio"),
+        }
+    }
     group.finish();
 }
 
-fn tcp_benches<R: BenchRuntime>(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &R, _: &str) {
+fn tcp_benches<R: BenchRuntime>(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &R) {
     for &size in SIZES {
         for &connections in CONNECTIONS {
             // Elements are complete request/echo round trips, not syscalls.
@@ -214,6 +225,7 @@ async fn echo<R: BenchRuntime>(
 }
 
 #[cfg(test)]
+#[allow(dead_code)] // Cargo also sets cfg(test) for harness-free benchmarks.
 mod tests {
     use super::*;
 

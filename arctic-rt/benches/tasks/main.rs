@@ -19,10 +19,7 @@ fn main() {
 
     Profile::from_env().describe();
 
-    println!(
-        "{:<12} {:<15} {:>10} {:>14} {:>12} {:>12} {:>12}",
-        "runtime", "scenario", "ns/op", "ops/sec", "allocs/op", "bytes/op", "peak Δ B"
-    );
+    metrics::header();
 
     let names = std::env::var("RUNTIME_BENCH_RUNTIMES").unwrap_or_else(|_| RUNTIMES.into());
     let mut failed = false;

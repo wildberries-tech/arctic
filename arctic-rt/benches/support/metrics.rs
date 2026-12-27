@@ -160,6 +160,13 @@ pub fn accuracy(name: &str, ms: u64, errors: &[i128; 10]) {
     });
 }
 
+pub fn header() {
+    println!(
+        "{:<13} {:<20} {:>10} {:>14} {:>12} {:>12} {:>12}",
+        "runtime", "scenario/count", "ns/op", "ops/sec", "allocs/op", "bytes/op", "peak Δ B"
+    );
+}
+
 pub fn print(name: &str, scenario: &str, ops: usize, elapsed: Duration, memory: Sample) {
     let heap = memory.heap;
     let ops = ops as f64;
@@ -177,8 +184,9 @@ pub fn print(name: &str, scenario: &str, ops: usize, elapsed: Duration, memory: 
         })
     });
 
+    let (name, scenario) = results::series(name, scenario);
     println!(
-        "{name:<12} {scenario:<15} {ns:>10.2} {:>14.0} {:>12.4} {:>12.2} {:>12}",
+        "{name:<13} {scenario:<20} {ns:>10.2} {:>14.0} {:>12.4} {:>12.2} {:>12}",
         1e9 / ns,
         heap.calls as f64 / ops,
         heap.bytes as f64 / ops,

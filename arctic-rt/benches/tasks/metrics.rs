@@ -3,7 +3,7 @@ mod shared;
 
 use std::time::Duration;
 
-pub use shared::{Measurement, Sample, save};
+pub use shared::{Measurement, Sample, header, save};
 
 pub async fn report<F: Future<Output = Sample>>(
     name: &str,

@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! # Optional: refresh the suites you want to compare.
-//! cargo bench -p arctic-rt --bench compare --bench multi_task
+//! cargo bench -p arctic-rt --bench compare
 //! cargo bench -p arctic-rt --bench tasks --bench nop --bench bench_timers
 //! cargo bench -p arctic-rt --bench bench_report
 //! ```
@@ -13,6 +13,8 @@
 //! describes the report host; older Criterion data has no host metadata.
 //!
 mod chart;
+#[path = "../profile.rs"]
+mod profile;
 #[path = "../results.rs"]
 mod results;
 mod system;
@@ -22,6 +24,7 @@ use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
+use profile::{EVENT_INTERVAL, EXPECTED_CQ_ENTRIES, Profile, SQ_ENTRIES};
 use results::{Batch, Metric, criterion_home};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -87,13 +90,31 @@ struct Card {
     rows: Vec<Row>,
 }
 
-// Keep profiles and suites separate even when both measure e.g. spawn_join.
-type Sections = BTreeMap<(String, String), BTreeMap<String, Card>>;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Suite {
+    Tasks,
+    Timers,
+    IoUring,
+    Network,
+}
+
+impl Suite {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tasks => "Tasks",
+            Self::Timers => "Timers",
+            Self::IoUring => "io_uring",
+            Self::Network => "Network",
+        }
+    }
+}
+
+type Sections = BTreeMap<(String, Suite), BTreeMap<String, Card>>;
 
 fn add(
     sections: &mut Sections,
     profile: &str,
-    suite: &str,
+    suite: Suite,
     scenario: &str,
     kind: Kind,
     mut row: Row,
@@ -105,8 +126,8 @@ fn add(
 
         let axis = match (suite, kind) {
             (_, Kind::Accuracy) => "Delay (ms)",
-            ("bench_timers", _) => "Timers",
-            ("Criterion · tcp_echo", _) => "Connections",
+            (Suite::Timers, _) => "Timers",
+            (Suite::Network, _) => "Connections",
             _ => "Tasks",
         };
 
@@ -116,7 +137,7 @@ fn add(
     };
 
     let card = sections
-        .entry((profile.into(), suite.into()))
+        .entry((profile.into(), suite))
         .or_default()
         .entry(title.into())
         .or_insert_with(|| Card {
@@ -137,7 +158,8 @@ fn criterion(sections: &mut Sections, home: &Path, path: &Path) -> Result<bool> 
     let dir = path.parent().unwrap();
     let bench: Benchmark = read(path)?;
 
-    let Some((scenario, profile)) = bench.group_id.rsplit_once('/') else {
+    // Old Criterion task groups may still be present after upgrading the suite.
+    let Some(profile) = bench.group_id.strip_prefix("tcp_echo/") else {
         return Ok(false);
     };
 
@@ -166,18 +188,13 @@ fn criterion(sections: &mut Sections, home: &Path, path: &Path) -> Result<bool> 
         .is_file()
         .then(|| format!("../{}", report.strip_prefix(home).unwrap().display()));
 
-    let parameter = match scenario {
-        "spawn_join" | "yield" => format!("{scenario}/{parameter}"),
-        "handoff" => parameter.replace("tasks", " tasks"),
-        "tcp_echo" => parameter.trim_end_matches("conn").replace("B_", " B/"),
-        _ => parameter,
-    };
+    let parameter = parameter.trim_end_matches("conn").replace("B_", " B/");
 
     add(
         sections,
         profile,
-        &format!("Criterion · {scenario}"),
-        &parameter,
+        Suite::Network,
+        &format!("TCP Echo · {parameter}"),
         Kind::Criterion,
         Row {
             parameter: None,
@@ -196,7 +213,22 @@ fn criterion(sections: &mut Sections, home: &Path, path: &Path) -> Result<bool> 
     Ok(true)
 }
 
-fn custom(sections: &mut Sections, batch: Batch) {
+fn custom(sections: &mut Sections, batch: Batch) -> bool {
+    let suite = match batch.suite.as_str() {
+        "tasks" => {
+            if batch.results.iter().any(|r| r.scenario == "spawn") {
+                eprintln!(
+                    "Skipping legacy tasks data for {}/{}; rerun cargo bench -p arctic-rt --bench tasks",
+                    batch.profile, batch.runtime
+                );
+                return false;
+            }
+            Suite::Tasks
+        }
+        "bench_timers" => Suite::Timers,
+        "nop" => Suite::IoUring,
+        _ => return false,
+    };
     for result in batch.results {
         let (kind, value, cells) = match result.metric {
             Metric::Timing {
@@ -233,32 +265,48 @@ fn custom(sections: &mut Sections, batch: Batch) {
             ),
         };
 
+        let (runtime, scenario) = results::series(&batch.runtime, &result.scenario);
         add(
             sections,
             &batch.profile,
-            &batch.suite,
-            &result.scenario,
+            suite,
+            &scenario,
             kind,
             Row {
                 parameter: None,
-                runtime: batch.runtime.clone(),
+                runtime: runtime.into(),
                 value,
                 cells,
                 link: None,
             },
         );
     }
+    true
 }
 
-fn order(label: &str) -> (&str, Vec<u64>) {
-    let prefix = label.split(|c: char| c.is_ascii_digit()).next().unwrap();
+fn scenario(label: &str) -> (usize, &str) {
+    const SCENARIOS: &[(&str, &str)] = &[
+        ("spawn", "Spawn"),
+        ("spawn_join", "Spawn + join"),
+        ("yield", "Yield"),
+        ("wakeup", "Wakeup"),
+        ("ping_pong_waker", "Ping-pong (Waker)"),
+        ("ping_pong_channel", "Ping-pong (Channel)"),
+        ("cancellation", "Cancellation"),
+        ("create", "Creation"),
+        ("expire", "Expiration"),
+        ("cancel", "Cancellation"),
+        ("accuracy", "Accuracy"),
+        ("nop", "NOP"),
+    ];
 
-    let numbers = label
-        .split(|c: char| !c.is_ascii_digit())
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    if let Some(index) = SCENARIOS.iter().position(|&(key, _)| key == label) {
+        return (index, SCENARIOS[index].1);
+    }
 
-    (prefix, numbers)
+    // TCP echo cards are ordered by payload size, not its string representation.
+    let size = label.split_whitespace().find_map(|s| s.parse().ok());
+    (size.unwrap_or(usize::MAX), label)
 }
 
 fn render_card(title: &str, card: &mut Card) -> Result<Value> {
@@ -321,8 +369,61 @@ fn render_card(title: &str, card: &mut Card) -> Result<Value> {
 
     Ok(
         json!({"title":title, "columns":card.kind.columns(), "rows":rows, "plots":plots,
-        "axis":card.axis, "legend":legend}),
+        "axis":card.axis, "legend":legend,
+        "scoped":card.rows.iter().any(|row| row.runtime == "arctic-scoped")}),
     )
+}
+
+fn profile_summary(sections: &Sections) -> Value {
+    let profiles = [Profile::Matched, Profile::Defaults].map(|profile| {
+        let count = sections.iter()
+            .filter(|((name, _), _)| name == profile.name())
+            .flat_map(|(_, cards)| cards.values())
+            .map(|card| card.rows.len())
+            .sum::<usize>();
+
+        let description = match profile {
+            Profile::Matched => "Align main ring sizes and scheduler intervals where supported. This is the default benchmark profile.",
+            Profile::Defaults => "Keep each runtime’s own queue and scheduler settings, using the same drivers and timer backends.",
+        };
+
+        json!({"name":profile.name(), "description":description, "count":count, "missing":count == 0})
+    });
+
+    // Driver defaults are not exposed by all builders. Recheck the main rings with
+    // strace -f -e io_uring_setup after changing runtime versions (see benches/README.md).
+    let arctic = arctic_rt::IoUringOptions::default();
+
+    let rows = [
+        (
+            "Arctic",
+            Some(arctic.buffer_entries.get()),
+            "wake_batch_size",
+            Some(0),
+        ),
+        ("Tokio", None, "event_interval", Some(61)),
+        ("Tokio-uring", Some(256), "event_interval (Tokio)", Some(61)),
+        ("Compio", Some(1024), "event_interval", Some(61)),
+        ("Glommio", Some(128), "native", None),
+        ("Monoio", Some(1024), "native", None),
+        ("Smol", None, "native", None),
+    ]
+    .map(|(name, sq, control, default_interval)| {
+        let matched_interval = match name {
+            "Arctic" | "Tokio" | "Compio" => Some(EVENT_INTERVAL),
+            _ => default_interval,
+        };
+
+        json!({
+            "name":name, "control":control,
+            "matched_ring":sq.map(|_| format!("{SQ_ENTRIES} / {EXPECTED_CQ_ENTRIES}")),
+            "default_ring":sq.map(|n| format!("{n} / {}", 2*n)),
+            "matched_interval":matched_interval, "default_interval":default_interval,
+            "has_interval":default_interval.is_some(), "has_ring":sq.is_some(),
+        })
+    });
+
+    json!({"profiles":profiles,"rows":rows})
 }
 
 fn main() -> Result<()> {
@@ -342,7 +443,9 @@ fn main() -> Result<()> {
         } else if path.starts_with(home.join("arctic-data"))
             && path.extension().is_some_and(|ext| ext == "json")
         {
-            custom(&mut sections, read(path)?);
+            if !custom(&mut sections, read(path)?) {
+                continue;
+            }
         } else {
             continue;
         }
@@ -356,13 +459,14 @@ fn main() -> Result<()> {
         return Err("No results. Run cargo bench -p arctic-rt first.".into());
     }
 
+    let settings = profile_summary(&sections);
     let mut groups = Vec::new();
     let mut count = 0;
     let mut charts = 0;
 
     for ((profile, suite), cards) in sections {
         let mut cards: Vec<_> = cards.into_iter().collect();
-        cards.sort_by(|a, b| order(&a.0).cmp(&order(&b.0)));
+        cards.sort_by_key(|(title, _)| scenario(title).0);
         count += cards.iter().map(|(_, c)| c.rows.len()).sum::<usize>();
 
         charts += cards.len()
@@ -373,10 +477,10 @@ fn main() -> Result<()> {
 
         let cards = cards
             .iter_mut()
-            .map(|(title, card)| render_card(title, card))
+            .map(|(title, card)| render_card(scenario(title).1, card))
             .collect::<Result<Vec<_>>>()?;
 
-        groups.push(json!({"profile":profile,"suite":suite,"cards":cards}));
+        groups.push(json!({"profile":profile,"suite":suite.name(),"cards":cards}));
     }
 
     let mut template = TinyTemplate::new();
@@ -385,7 +489,7 @@ fn main() -> Result<()> {
     let page = template.render(
         "index",
         &json!({"groups":groups, "count":count, "charts":charts,
-        "system":system::info(), "oldest":system::date(oldest), "latest":system::date(latest),
+        "settings":settings, "system":system::info(), "oldest":system::date(oldest), "latest":system::date(latest),
         "css":include_str!("style.css")}),
     )?;
 

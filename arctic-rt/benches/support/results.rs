@@ -18,6 +18,17 @@ pub struct ResultRow {
     pub metric: Metric,
 }
 
+// Keep the on-disk keys stable while comparing both cancellation methods in one series group.
+pub fn series<'a>(runtime: &'a str, scenario: &'a str) -> (&'a str, std::borrow::Cow<'a, str>) {
+    if runtime == "arctic"
+        && let Some(tasks) = scenario.strip_prefix("cancel_scoped/")
+    {
+        return ("arctic-scoped", format!("cancellation/{tasks}").into());
+    }
+
+    (runtime, scenario.into())
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Metric {
     Timing {

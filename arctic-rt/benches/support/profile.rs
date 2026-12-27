@@ -4,10 +4,10 @@
 
 use compio::driver::{DriverType, ProactorBuilder};
 
-const SQ_ENTRIES: u32 = 1024;
+pub const SQ_ENTRIES: u32 = 1024;
 // Glommio cannot set CQSIZE. Leave it unset everywhere to keep setup flags at zero.
-const EXPECTED_CQ_ENTRIES: u32 = 2 * SQ_ENTRIES;
-const EVENT_INTERVAL: usize = 61;
+pub const EXPECTED_CQ_ENTRIES: u32 = 2 * SQ_ENTRIES;
+pub const EVENT_INTERVAL: usize = 61;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Profile {

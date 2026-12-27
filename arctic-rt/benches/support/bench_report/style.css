@@ -41,7 +41,7 @@ h1 {
 .eyebrow,
 dt,
 small,
-.title span {
+.profile-link {
     font:
         600 12px/1.5 system-ui,
         sans-serif;
@@ -54,6 +54,7 @@ small,
 }
 
 .machine,
+.profiles,
 article {
     background: white;
     border: 1px solid #dce5ec;
@@ -64,6 +65,46 @@ article {
 
 .machine {
     margin-top: -2rem;
+}
+
+.profiles {
+    margin-top: 1rem;
+    font-size: 14px;
+}
+
+.profiles .grid {
+    margin: 1rem 0;
+}
+
+.profiles h3 {
+    margin-bottom: 0.25rem;
+}
+
+.profiles code {
+    overflow-wrap: anywhere;
+}
+
+.profiles table {
+    font-size: 13px;
+}
+
+.profiles th, .profiles td {
+    text-align: center;
+    padding: 0.4rem 0.7rem;
+}
+
+.profiles th[scope="row"] {
+    text-align: left;
+}
+
+.profiles thead {
+    background: #f3f6f9;
+}
+
+.profiles .note {
+    margin-top: 0.8rem;
+    color: #53677b;
+    font-size: 13px;
 }
 
 .machine h2 {
@@ -104,7 +145,7 @@ nav {
 }
 
 nav a,
-.title span {
+.profile-link {
     padding: 0.32rem 0.65rem;
     border-radius: 6px;
     background: #d9eeef;
@@ -127,7 +168,7 @@ h3 {
     padding: 1.6rem 0 0.75rem;
 }
 
-.title a {
+.title a:last-child {
     margin-left: auto;
 }
 
