@@ -1,34 +1,7 @@
 use std::future::Future;
 use std::net::TcpStream;
 
-use super::tcp::BenchStream;
-
-const EVENT_INTERVAL: usize = 61;
-const SQ_ENTRIES: u32 = 1024;
-const CQ_ENTRIES: u32 = 2048;
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Profile {
-    Defaults,
-    Matched,
-}
-
-impl Profile {
-    pub fn from_env() -> Self {
-        match std::env::var("RUNTIME_BENCH_PROFILE").as_deref() {
-            Ok("defaults") => Self::Defaults,
-            Ok("matched") | Err(std::env::VarError::NotPresent) => Self::Matched,
-            other => panic!("invalid RUNTIME_BENCH_PROFILE: {other:?}; use defaults or matched"),
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Defaults => "defaults",
-            Self::Matched => "matched",
-        }
-    }
-}
+use super::{Profile, tcp::BenchStream};
 
 pub trait BenchRuntime: Sized {
     const NAME: &'static str;
@@ -45,25 +18,7 @@ pub struct Arctic(arctic_rt::Runtime);
 
 impl Arctic {
     pub fn new(profile: Profile) -> Self {
-        let mut io_uring = arctic_rt::IoUringOptions::default();
-        let wake_batch_size = if profile == Profile::Matched {
-            io_uring.buffer_entries = SQ_ENTRIES.try_into().unwrap();
-            io_uring.cqsize = Some(CQ_ENTRIES);
-            EVENT_INTERVAL
-        } else {
-            0
-        };
-        eprintln!(
-            "Arctic: wake_batch_size={}, SQ={}, CQ={:?}, SQPOLL=off",
-            wake_batch_size, io_uring.buffer_entries, io_uring.cqsize
-        );
-        Self(
-            arctic_rt::Builder::new()
-                .wake_batch_size(wake_batch_size)
-                .io_uring(io_uring)
-                .build()
-                .expect("build Arctic io_uring"),
-        )
+        Self(profile.arctic().build().expect("build Arctic io_uring"))
     }
 }
 
@@ -93,27 +48,7 @@ pub struct Compio(compio::runtime::Runtime);
 
 impl Compio {
     pub fn new(profile: Profile) -> Self {
-        let mut builder = compio::runtime::RuntimeBuilder::new();
-        let mut driver = compio::driver::ProactorBuilder::new();
-        driver.driver_type(compio::driver::DriverType::IoUring);
-        if profile == Profile::Matched {
-            driver.capacity(SQ_ENTRIES).cqsize(CQ_ENTRIES);
-            driver
-                .single_issuer(false)
-                .coop_taskrun(false)
-                .taskrun_flag(false)
-                .defer_taskrun(false);
-            builder.event_interval(EVENT_INTERVAL);
-        }
-        builder.with_proactor(driver);
-        let runtime = builder.build().expect("build compio io_uring");
-        assert_eq!(
-            runtime.driver_type(),
-            compio::driver::DriverType::IoUring,
-            "compio must not fall back to polling in this benchmark"
-        );
-        eprintln!("compio: io_uring, profile={}, SQPOLL=off", profile.name());
-        Self(runtime)
+        Self(profile.compio())
     }
 }
 
@@ -146,11 +81,8 @@ pub struct Tokio {
 
 impl Tokio {
     pub fn new(profile: Profile) -> Self {
-        let mut builder = tokio::runtime::Builder::new_current_thread();
+        let mut builder = profile.tokio();
         builder.enable_io();
-        if profile == Profile::Matched {
-            builder.event_interval(EVENT_INTERVAL as u32);
-        }
         eprintln!(
             "Tokio: current_thread + LocalSet, epoll, profile={}",
             profile.name()

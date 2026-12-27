@@ -1,11 +1,13 @@
 #![allow(dead_code)]
 
+mod profile;
 mod runtimes;
 pub mod tcp;
 pub mod workloads;
 
+pub use profile::Profile;
 #[allow(unused_imports)]
-pub use runtimes::{Arctic, BenchRuntime, Compio, Profile, Tokio};
+pub use runtimes::{Arctic, BenchRuntime, Compio, Tokio};
 
 use std::future::Future;
 use std::task::Poll;
@@ -15,6 +17,7 @@ use criterion::Criterion;
 use futures::channel::oneshot;
 
 pub fn criterion() -> Criterion {
+    Profile::from_env().describe();
     eprintln!(
         "runtime comparison: profile={}, runtimes={}, arch={}; no tracing subscriber",
         Profile::from_env().name(),

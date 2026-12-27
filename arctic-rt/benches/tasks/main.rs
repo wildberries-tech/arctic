@@ -1,9 +1,12 @@
 mod metrics;
+#[path = "../support/profile.rs"]
+mod profile;
 mod workloads;
 
 use std::future::Future;
 use std::process::Command;
 
+use profile::Profile;
 use workloads::run;
 
 const RUNTIMES: &str = "arctic,tokio,tokio-uring,compio,glommio,monoio,smol";
@@ -12,6 +15,8 @@ fn main() {
     if let Ok(name) = std::env::var("ARCTIC_TASK_BENCH_CHILD") {
         return dispatch(&name);
     }
+
+    Profile::from_env().describe();
 
     println!(
         "{:<12} {:<15} {:>10} {:>14} {:>12} {:>12} {:>12}",
@@ -72,28 +77,28 @@ impl Spawn for smol::LocalExecutor<'static> {
 }
 
 fn dispatch(name: &str) {
+    let profile = Profile::from_env();
+
     match name {
-        "arctic" => arctic_rt::Builder::new()
+        "arctic" => profile
+            .arctic()
             .build()
             .expect("arctic runtime")
             .block_on(run(name, &Arctic))
             .expect("run arctic benches"),
         "tokio" => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .expect("build tokio runtime");
-
+            let rt = profile.tokio().build().expect("build tokio runtime");
             tokio::task::LocalSet::new().block_on(&rt, run(name, &Tokio));
         }
-        "tokio-uring" => tokio_uring::start(run(name, &TokioUring)),
-        "compio" => compio::runtime::Runtime::new()
-            .expect("build compio runtime")
-            .block_on(run(name, &Compio)),
-        "glommio" => glommio::LocalExecutorBuilder::default()
+        "tokio-uring" => profile.tokio_uring().start(run(name, &TokioUring)),
+        "compio" => profile.compio().block_on(run(name, &Compio)),
+        "glommio" => profile
+            .glommio()
             .make()
             .expect("build glommio runtime")
             .run(run(name, &Glommio)),
-        "monoio" => monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+        "monoio" => profile
+            .monoio()
             .build()
             .expect("build monoio runtime")
             .block_on(run(name, &Monoio)),

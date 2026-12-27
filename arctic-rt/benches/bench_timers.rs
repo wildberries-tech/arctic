@@ -15,10 +15,10 @@
 //! - `cancel/N`: drop the entire registered batch before the first deadline.
 //!   This measures cancellation requests, not deferred cleanup or kernel completions.
 //! - `expire/10000`: register 10k timers with one target deadline (+50 ms), then measure from that
-//!    deadline until all futures complete. All timers share one ask waker. No per-timer task
-//!    spawning or network I/O is involved.
+//!   deadline until all futures complete. All timers share one task waker. No per-timer task
+//!   spawning or network I/O is involved.
 //! - `accuracy`: signed wake-up error in µs (actual minus requested delay) for ten sequential waits
-//!    at each of 1 ms, 10 ms, 100 ms and 1 s. Negative means early.
+//!   at each of 1 ms, 10 ms, 100 ms and 1 s. Negative means early.
 //!
 //! Batch timings are medians of five runs, normalized per timer. A separate pass counts Rust
 //! allocations and requested bytes per timer, plus peak net live-byte increase per batch
@@ -27,6 +27,8 @@
 
 #[path = "support/metrics.rs"]
 mod metrics;
+#[path = "support/profile.rs"]
+mod profile;
 
 use std::future::poll_fn;
 use std::pin::Pin;
@@ -36,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use arctic_rt::time::{TimeoutBackendConfig, Timer};
 use metrics::{Measurement, Sample};
+use profile::Profile;
 
 const RUNTIMES: &str = "arctic,tokio,tokio-uring,compio,glommio,monoio,smol";
 const ARCTIC: [&str; 3] = ["arctic-uring", "arctic-btree", "arctic-wheel"];
@@ -47,6 +50,8 @@ fn main() {
     if let Ok(name) = std::env::var("ARCTIC_TIMER_BENCH_CHILD") {
         return dispatch(&name);
     }
+
+    Profile::from_env().describe();
 
     println!(
         "{:<12} {:<15} {:>10} {:>14} {:>12} {:>12} {:>12}",
@@ -83,6 +88,7 @@ fn main() {
 }
 
 fn dispatch(name: &str) {
+    let profile = Profile::from_env();
     let tokio_timer = |at: Instant| tokio::time::sleep_until(at.into());
 
     match name {
@@ -93,7 +99,8 @@ fn dispatch(name: &str) {
                 _ => TimeoutBackendConfig::TimeWheel(Default::default()),
             };
 
-            arctic_rt::Builder::new()
+            profile
+                .arctic()
                 .timeout_backend(config)
                 .build()
                 .expect("build arctic")
@@ -105,22 +112,25 @@ fn dispatch(name: &str) {
                 }))
                 .expect("run arctic");
         }
-        "tokio" => tokio::runtime::Builder::new_current_thread()
+        "tokio" => profile
+            .tokio()
             .enable_time()
             .build()
             .expect("build tokio")
             .block_on(run(name, tokio_timer)),
-        "tokio-uring" => tokio_uring::start(run(name, tokio_timer)),
-        "compio" => compio::runtime::Runtime::new()
-            .expect("build compio")
+        "tokio-uring" => profile.tokio_uring().start(run(name, tokio_timer)),
+        "compio" => profile
+            .compio()
             .block_on(run(name, compio::time::sleep_until)),
-        "glommio" => glommio::LocalExecutorBuilder::default()
+        "glommio" => profile
+            .glommio()
             .make()
             .expect("build glommio")
             .run(run(name, |at| {
                 glommio::timer::Timer::new(at.saturating_duration_since(Instant::now()))
             })),
-        "monoio" => monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+        "monoio" => profile
+            .monoio()
             .enable_timer()
             .build()
             .expect("build monoio")
