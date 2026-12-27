@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use net_benches::Runtime;
+use net_benches::{ProxyProfile, Runtime};
 use plotters::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -11,11 +11,19 @@ use tinytemplate::TinyTemplate;
 use crate::scenario::{Config, Plan};
 
 #[derive(Debug, Deserialize)]
-pub struct Metrics {
-    requests_per_s: f64,
-    payload_bytes_per_s_each_way: f64,
-    mean_rtt_us: f64,
-    max_rtt_us: f64,
+#[serde(untagged)]
+pub enum Metrics {
+    Exchange {
+        requests_per_s: f64,
+        payload_bytes_per_s_each_way: f64,
+        mean_rtt_us: f64,
+        max_rtt_us: f64,
+    },
+    Stream {
+        upload_bytes_per_s: f64,
+        download_bytes_per_s: f64,
+        elapsed_s: f64,
+    },
 }
 
 impl Metrics {
@@ -29,12 +37,31 @@ impl Metrics {
     }
 
     fn values(&self) -> [f64; 4] {
-        [
-            self.requests_per_s,
-            self.payload_bytes_per_s_each_way / 1048576.,
-            self.mean_rtt_us,
-            self.max_rtt_us,
-        ]
+        const MIB: f64 = 1048576.;
+
+        match *self {
+            Self::Exchange {
+                requests_per_s,
+                payload_bytes_per_s_each_way,
+                mean_rtt_us,
+                max_rtt_us,
+            } => [
+                requests_per_s,
+                payload_bytes_per_s_each_way / MIB,
+                mean_rtt_us,
+                max_rtt_us,
+            ],
+            Self::Stream {
+                upload_bytes_per_s,
+                download_bytes_per_s,
+                elapsed_s,
+            } => [
+                upload_bytes_per_s / MIB,
+                download_bytes_per_s / MIB,
+                (upload_bytes_per_s + download_bytes_per_s) / MIB,
+                elapsed_s * 1000.,
+            ],
+        }
     }
 }
 
@@ -114,12 +141,13 @@ pub fn write(
 fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Result<String> {
     let rows: Vec<_> = plans.iter().zip(results).collect();
 
-    let groups =
-        rows.chunk_by(|(a, _), (b, _)| a.run == b.run && a.payload_bytes == b.payload_bytes);
+    let groups = rows.chunk_by(|(a, _), (b, _)| {
+        a.run == b.run && a.profile == b.profile && a.payload_bytes == b.payload_bytes
+    });
 
     let mut sections = Vec::new();
 
-    let titles = [
+    let exchange_titles = [
         "Requests/s ↑",
         "MiB/s per direction ↑",
         "Mean RTT (µs) ↓",
@@ -128,6 +156,24 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
     for group in groups {
         let (plan, _) = group[0];
+        let is_streaming = plan.profile.is_some_and(ProxyProfile::is_streaming);
+
+        let is_slow = matches!(
+            plan.profile,
+            Some(ProxyProfile::SlowClient | ProxyProfile::SlowUpstream)
+        );
+
+        let titles = if is_streaming {
+            [
+                "Upload MiB/s ↑",
+                "Download MiB/s ↑",
+                "Total MiB/s ↑",
+                "Elapsed (ms) ↓",
+            ]
+        } else {
+            exchange_titles
+        };
+
         let mut plots = Vec::new();
         let mut data = Vec::new();
 
@@ -160,13 +206,14 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
         sections.push(json!({
             "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
-            "plots": plots, "rows": data,
+            "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
+            "plots": plots, "rows": data, "titles": titles,
         }));
     }
 
     let mut template = TinyTemplate::new();
     template.add_template("index", include_str!("index.html.tt"))?;
-    let context = json!({"sections": sections, "css": include_str!("style.css"), "titles": titles});
+    let context = json!({"sections": sections, "css": include_str!("style.css")});
     Ok(template.render("index", &context)?)
 }
 
@@ -178,18 +225,15 @@ mod tests {
 
     #[test]
     fn failed_measurements_stay_in_their_run() -> Result<()> {
-        let input = include_str!("../example.toml");
-        let (machines, run) = input.split_once("[[runs]]").context("missing sample run")?;
+        let mut input: toml::Table = toml::from_str(include_str!("../example.toml"))?;
 
-        let run = run
-            .lines()
-            .filter(|line| !line.starts_with("runtimes"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        for name in ["tcp_echo", "tcp_proxy"] {
+            input["scenarios"][name]["runtimes"] = vec!["tokio"].into();
+        }
 
-        let run = run.replace("[4096, 8192, 16384]", "4096");
-        let entry = format!("[[runs]]\n{run}\nruntimes = [\"tokio\"]\n");
-        let config: Config = toml::from_str(&format!("{machines}{entry}{entry}"))?;
+        input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
+        input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
+        let config: Config = input.try_into()?;
         let plans = config.plans()?;
 
         let results = [
@@ -199,7 +243,7 @@ mod tests {
             },
             Measurement {
                 file: "002.json".into(),
-                result: Ok(Metrics {
+                result: Ok(Metrics::Exchange {
                     requests_per_s: 1234.,
                     payload_bytes_per_s_each_way: 1048576.,
                     mean_rtt_us: 8.,
@@ -212,6 +256,8 @@ mod tests {
         assert_eq!(page.matches("<section>").count(), 2);
         assert!(page.contains("&lt;failed&gt;"));
         assert!(page.contains("1234.00"));
+        assert!(page.contains("TCP echo"));
+        assert!(page.contains("TCP proxy / small_packets"));
         Ok(())
     }
 }

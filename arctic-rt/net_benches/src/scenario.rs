@@ -1,13 +1,12 @@
-use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use net_benches::{EchoLoad, EchoServer, Runtime};
-use serde::{Deserialize, Serialize};
+use net_benches::{EchoLoad, ProxyProfile, Runtime, TcpServer, Traffic, Upstream};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Loadgen,
@@ -18,18 +17,55 @@ pub enum Role {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Machine {
-    pub role: Role,
     pub ssh: String,
     pub ssh_port: Option<u16>,
     pub identity_file: Option<PathBuf>,
-    pub ip: Option<IpAddr>,
+    ip: Option<IpAddr>,
+}
+
+impl Machine {
+    fn validate(&self, role: Role) -> Result<()> {
+        let is_valid = !self.ssh.is_empty()
+            && !self.ssh.starts_with('-')
+            && !self.ssh.contains(char::is_whitespace);
+
+        ensure!(is_valid, "{role:?}: invalid SSH destination");
+        ensure!(self.ssh_port != Some(0), "{role:?}: invalid SSH port");
+        Ok(())
+    }
+
+    fn endpoint(&self, port: u16, role: Role) -> Result<SocketAddr> {
+        let ip = self
+            .ip
+            .with_context(|| format!("{role:?} needs a benchmark ip"))?;
+
+        ensure!(
+            !ip.is_unspecified() && port != 0,
+            "invalid {role:?} endpoint"
+        );
+
+        Ok(SocketAddr::new(ip, port))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Machines {
+    loadgen: Machine,
+    server: Machine,
+    upstream: Option<Machine>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    machines: BTreeMap<String, Machine>,
+    machines: Machines,
+    #[serde(rename = "scenarios", deserialize_with = "scenarios")]
     pub runs: Vec<Scenario>,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 fn runtimes() -> Vec<Runtime> {
@@ -40,7 +76,15 @@ fn payloads() -> Vec<usize> {
     vec![4096, 8192, 16384]
 }
 
-fn sizes<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<usize>, D::Error> {
+fn profiles() -> Vec<ProxyProfile> {
+    ProxyProfile::ALL.to_vec()
+}
+
+fn slow_read_us() -> u64 {
+    1000
+}
+
+fn sizes<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<usize>, D::Error> {
     #[derive(Debug, Deserialize)]
     #[serde(untagged)]
     enum Sizes {
@@ -55,23 +99,68 @@ fn sizes<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<usize>, D::Er
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "scenario", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
+pub struct TcpEcho {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    connections: usize,
+    requests_per_connection: u32,
+    #[serde(default = "runtimes")]
+    runtimes: Vec<Runtime>,
+    #[serde(default = "payloads", deserialize_with = "sizes")]
+    payload_bytes: Vec<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpProxy {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    upstream_port: u16,
+    connections: usize,
+    requests_per_connection: u32,
+    #[serde(default = "runtimes")]
+    runtimes: Vec<Runtime>,
+    #[serde(default = "profiles")]
+    profiles: Vec<ProxyProfile>,
+    #[serde(default = "slow_read_us")]
+    slow_read_us: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "scenario", rename_all = "snake_case")]
 pub enum Scenario {
-    TcpEcho {
-        server: String,
-        loadgen: String,
-        port: u16,
-        connections: usize,
-        #[serde(default = "runtimes")]
-        runtimes: Vec<Runtime>,
-        #[serde(default = "payloads", deserialize_with = "sizes")]
-        payload_bytes: Vec<usize>,
-        requests_per_connection: u32,
-    },
+    TcpEcho(TcpEcho),
+    TcpProxy(TcpProxy),
+}
+
+fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Error> {
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Sections {
+        tcp_echo: Option<TcpEcho>,
+        tcp_proxy: Option<TcpProxy>,
+    }
+
+    let sections = Sections::deserialize(input)?;
+    let mut runs = Vec::new();
+
+    if let Some(echo) = sections.tcp_echo.filter(|s| s.enabled) {
+        runs.push(Scenario::TcpEcho(echo));
+    }
+
+    if let Some(proxy) = sections.tcp_proxy.filter(|s| s.enabled) {
+        runs.push(Scenario::TcpProxy(proxy));
+    }
+
+    Ok(runs)
 }
 
 #[derive(Debug)]
 pub struct Worker<'a> {
+    pub role: Role,
     pub machine: &'a Machine,
     pub binary: &'static str,
     pub params: Value,
@@ -82,23 +171,26 @@ pub struct Plan<'a> {
     pub run: usize,
     pub runtime: Runtime,
     pub payload_bytes: usize,
+    pub profile: Option<ProxyProfile>,
     pub services: Vec<Worker<'a>>,
     pub driver: Worker<'a>,
 }
 
+fn validate_list<T: PartialEq>(values: &[T], name: &str) -> Result<()> {
+    ensure!(!values.is_empty(), "empty {name}");
+
+    for (i, value) in values.iter().enumerate() {
+        ensure!(!values[..i].contains(value), "duplicate {name}");
+    }
+
+    Ok(())
+}
+
 impl Config {
     pub fn plans(&self) -> Result<Vec<Plan<'_>>> {
-        ensure!(!self.runs.is_empty(), "no runs configured");
-
-        for (name, machine) in &self.machines {
-            let is_valid = !machine.ssh.is_empty()
-                && !machine.ssh.starts_with('-')
-                && !machine.ssh.contains(char::is_whitespace);
-
-            ensure!(is_valid, "{name}: invalid SSH destination");
-            ensure!(machine.ssh_port != Some(0), "{name}: invalid SSH port");
-        }
-
+        ensure!(!self.runs.is_empty(), "no enabled scenarios");
+        self.machines.loadgen.validate(Role::Loadgen)?;
+        self.machines.server.validate(Role::Server)?;
         let mut plans = Vec::new();
 
         for (i, run) in self.runs.iter().enumerate() {
@@ -109,104 +201,139 @@ impl Config {
         Ok(plans)
     }
 
-    fn machine(&self, name: &str, role: Role) -> Result<&Machine> {
-        let machine = self
-            .machines
-            .get(name)
-            .with_context(|| format!("unknown machine: {name}"))?;
-
-        ensure!(
-            machine.role == role,
-            "{name}: expected {role:?}, got {:?}",
-            machine.role
-        );
-
-        Ok(machine)
-    }
-
     fn expand<'a>(
         &'a self,
         run: usize,
         scenario: &Scenario,
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
-        match scenario {
-            Scenario::TcpEcho {
-                server,
-                loadgen,
-                port,
-                connections,
-                runtimes,
-                payload_bytes,
-                requests_per_connection,
-            } => {
-                let server = self.machine(server, Role::Server)?;
-                let loadgen = self.machine(loadgen, Role::Loadgen)?;
-                let ip = server.ip.context("server needs a benchmark ip")?;
+        let (port, connections, requests_per_connection, runtimes) = match scenario {
+            Scenario::TcpEcho(s) => (
+                s.port,
+                s.connections,
+                s.requests_per_connection,
+                &s.runtimes,
+            ),
+            Scenario::TcpProxy(s) => (
+                s.port,
+                s.connections,
+                s.requests_per_connection,
+                &s.runtimes,
+            ),
+        };
 
-                ensure!(
-                    !ip.is_unspecified() && *port != 0,
-                    "invalid server endpoint"
-                );
+        let server = &self.machines.server;
+        let address = server.endpoint(port, Role::Server)?;
+        validate_list(runtimes, "runtime")?;
+        ensure!(
+            (1..=1024).contains(&connections),
+            "connections must be 1..=1024"
+        );
+        ensure!(
+            requests_per_connection > 0,
+            "requests_per_connection must be positive"
+        );
 
-                ensure!(
-                    (1..=1024).contains(connections),
-                    "connections must be 1..=1024"
-                );
+        let mut add = |size, backend: Option<(&'a Machine, Upstream)>| {
+            for &runtime in runtimes {
+                let mut services = Vec::new();
+                let mut upstream = None;
+                let mut traffic = None;
 
-                ensure!(!runtimes.is_empty(), "empty runtimes");
-                ensure!(!payload_bytes.is_empty(), "empty payload_bytes");
+                if let Some((machine, params)) = &backend {
+                    upstream = Some(params.address);
+                    traffic = Some(params.traffic);
 
-                for (i, runtime) in runtimes.iter().enumerate() {
-                    ensure!(!runtimes[..i].contains(runtime), "duplicate runtime");
+                    services.push(Worker {
+                        role: Role::Upstream,
+                        machine,
+                        binary: "tcp-upstream",
+                        params: json!(params),
+                    });
                 }
 
-                ensure!(
-                    *requests_per_connection > 0,
-                    "requests_per_connection must be positive"
-                );
+                services.push(Worker {
+                    role: Role::Server,
+                    machine: server,
+                    binary: "tcp-echo-server",
+                    params: json!(TcpServer {
+                        address,
+                        runtime,
+                        upstream
+                    }),
+                });
 
-                let address = SocketAddr::new(ip, *port);
+                let load = EchoLoad {
+                    address,
+                    connections,
+                    payload_bytes: size,
+                    requests_per_connection,
+                    traffic,
+                };
 
-                for (i, &size) in payload_bytes.iter().enumerate() {
+                plans.push(Plan {
+                    run,
+                    runtime,
+                    payload_bytes: size,
+                    profile: traffic.map(|t| t.profile),
+                    services,
+                    driver: Worker {
+                        role: Role::Loadgen,
+                        machine: &self.machines.loadgen,
+                        binary: "tcp-echo-loadgen",
+                        params: json!(load),
+                    },
+                });
+            }
+        };
+
+        match scenario {
+            Scenario::TcpEcho(echo) => {
+                validate_list(&echo.payload_bytes, "payload size")?;
+
+                for &size in &echo.payload_bytes {
                     ensure!(
                         (1..=1048576).contains(&size),
                         "payload_bytes must be 1..=1048576"
                     );
-                    ensure!(
-                        !payload_bytes[..i].contains(&size),
-                        "duplicate payload size"
-                    );
-
-                    for &runtime in runtimes {
-                        let load = EchoLoad {
-                            address,
-                            connections: *connections,
-                            payload_bytes: size,
-                            requests_per_connection: *requests_per_connection,
-                        };
-
-                        plans.push(Plan {
-                            run,
-                            runtime,
-                            payload_bytes: size,
-                            services: vec![Worker {
-                                machine: server,
-                                binary: "tcp-echo-server",
-                                params: json!(EchoServer { address, runtime }),
-                            }],
-                            driver: Worker {
-                                machine: loadgen,
-                                binary: "tcp-echo-loadgen",
-                                params: json!(load),
-                            },
-                        });
-                    }
+                    add(size, None);
                 }
+            }
+            Scenario::TcpProxy(proxy) => {
+                let machine = self
+                    .machines
+                    .upstream
+                    .as_ref()
+                    .context("tcp_proxy requires [machines.upstream]")?;
+                machine.validate(Role::Upstream)?;
+                let endpoint = machine.endpoint(proxy.upstream_port, Role::Upstream)?;
+                ensure!(
+                    endpoint != address,
+                    "proxy and upstream endpoints must differ"
+                );
+                validate_list(&proxy.profiles, "proxy profile")?;
+                ensure!(
+                    (1..=1_000_000).contains(&proxy.slow_read_us),
+                    "slow_read_us must be 1..=1000000"
+                );
 
-                Ok(())
+                for &profile in &proxy.profiles {
+                    let traffic = Traffic {
+                        profile,
+                        slow_read_us: proxy.slow_read_us,
+                        chunks: requests_per_connection,
+                    };
+
+                    let params = Upstream {
+                        address: endpoint,
+                        traffic,
+                    };
+                    add(profile.payload_bytes(), Some((machine, params)));
+                }
             }
         }
+
+        Ok(())
     }
 }
 
@@ -216,25 +343,48 @@ impl Config {
 mod tests {
     use test_case::test_case;
 
-    use super::Config;
+    use super::{Config, Role};
 
     const EXAMPLE: &str = include_str!("../example.toml");
 
     #[test]
     fn echo_only_needs_two_roles() {
-        let mut config: Config = toml::from_str(EXAMPLE).expect("valid example config");
-        config.machines.remove("backend");
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        input["scenarios"]["tcp_proxy"]["enabled"] = false.into();
+        let mut config: Config = input.try_into().expect("valid echo config");
+        config.machines.upstream = None;
 
         let plans = config.plans().expect("valid two-machine plan");
-        let plan = &plans[0];
-        assert_eq!(plan.services.len(), 1);
         assert_eq!(plans.len(), 21);
-        let address = &plan.services[0].params["address"];
-        assert_eq!(address, &plan.driver.params["address"]);
+        assert_eq!(plans[0].services.len(), 1);
     }
 
-    #[test_case("\"client\"", "\"backend\""; "wrong role")]
-    #[test_case("\"echo\"", "\"missing\""; "unknown machine")]
+    #[test]
+    fn proxy_requires_upstream() {
+        let mut config: Config = toml::from_str(EXAMPLE).expect("valid example config");
+        config.machines.upstream = None;
+        assert!(config.plans().is_err());
+    }
+
+    #[test]
+    fn scenarios_share_machines() {
+        let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
+        let plans = config.plans().expect("valid suite");
+        assert_eq!(plans.len(), 56);
+        let echo = &plans[0];
+
+        for plan in &plans[21..] {
+            let backend = &plan.services[0];
+            let proxy = &plan.services[1];
+            assert_eq!(backend.role, Role::Upstream);
+            assert!(std::ptr::eq(echo.driver.machine, plan.driver.machine));
+            assert!(std::ptr::eq(echo.services[0].machine, proxy.machine));
+            assert_eq!(backend.params["address"], proxy.params["upstream"]);
+            assert_eq!(proxy.params["address"], plan.driver.params["address"]);
+        }
+    }
+
+    #[test_case("enabled = true", "enabled = false"; "all disabled")]
     #[test_case("[4096, 8192, 16384]", "0"; "empty payload")]
     #[test_case("4096", "8192"; "duplicate size")]
     #[test_case("\"arctic\"", "\"tokio\""; "duplicate runtime")]

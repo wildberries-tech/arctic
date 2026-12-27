@@ -1,14 +1,4 @@
-//! Each server runs one task per connection. The generator uses one OS thread per persistent
-//! TCP connection (`connections`: 1–1024) with TCP_NODELAY and one outstanding request per connection.
-//! It checks every response against the request (`payload_bytes`: 1–1048576) and issues
-//! `requests_per_connection` requests on each connection. Connect and blocking socket I/O have
-//! 10-second timeouts.
-//!
-//! Connection setup and thread creation are outside the measured interval.
-//! Throughput includes response validation. RTT is measured on the generator from the start
-//! of the write through the complete read, before validation. `payload_bytes_per_s_each_way`
-//! counts payload in **one** direction, excluding headers. The server reports accepted connections.
-//! No clock synchronization is needed.
+//! Substitute native binaries and local pipes for Cargo and SSH. All TCP traffic is real.
 
 #![cfg(feature = "workers")]
 
@@ -31,6 +21,7 @@ fn loopback_run() -> Result<()> {
             r#"#!/bin/sh
 printf '{"target":{"name":"tcp-echo-server"},"executable":"%s"}\n' "$SERVER"
 printf '{"target":{"name":"tcp-echo-loadgen"},"executable":"%s"}\n' "$LOADGEN"
+printf '{"target":{"name":"tcp-upstream"},"executable":"%s"}\n' "$UPSTREAM"
 "#,
         ),
         (
@@ -50,18 +41,28 @@ exec sh -c "$1"
 
     let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
 
-    let config = include_str!("../example.toml")
-        .replace("10.0.0.2", "127.0.0.1")
-        .replace("9000", &port.to_string())
-        .replace("= 10000", "= 10");
+    let backend = TcpListener::bind("127.0.0.2:0")?.local_addr()?.port();
 
-    fs::write(dir.join("test.toml"), config)?;
+    let mut config: toml::Table = toml::from_str(include_str!("../example.toml"))?;
+    config["machines"]["server"]["ip"] = "127.0.0.1".into();
+    config["machines"]["upstream"]["ip"] = "127.0.0.2".into();
+
+    for name in ["tcp_echo", "tcp_proxy"] {
+        let scenario = &mut config["scenarios"][name];
+        scenario["port"] = i64::from(port).into();
+        scenario["requests_per_connection"] = 10.into();
+    }
+
+    config["scenarios"]["tcp_proxy"]["connections"] = 2.into();
+    config["scenarios"]["tcp_proxy"]["upstream_port"] = i64::from(backend).into();
+    fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
         .current_dir(&dir)
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
         .env("SERVER", env!("CARGO_BIN_EXE_tcp-echo-server"))
         .env("LOADGEN", env!("CARGO_BIN_EXE_tcp-echo-loadgen"))
+        .env("UPSTREAM", env!("CARGO_BIN_EXE_tcp-upstream"))
         .args(["test.toml", "reports"])
         .output()?;
 
@@ -74,8 +75,10 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
-    assert_eq!(html.matches("<svg").count(), 12);
-    assert_eq!(html.matches("<section>").count(), 3);
+    assert_eq!(html.matches("<svg").count(), 32);
+    assert_eq!(html.matches("<section>").count(), 8);
+    assert!(html.contains("Upload MiB/s"));
+    assert!(html.contains("Receiver delay per chunk"));
 
     for i in 0..21 {
         let file = format!("{:03}.json", i + 1);
@@ -86,6 +89,39 @@ exec sh -c "$1"
         assert_eq!(report["driver_parameters"]["payload_bytes"], expected_size);
         assert_eq!(report["reports"][0]["metrics"]["requests"], 80);
         assert_eq!(report["reports"][1]["metrics"]["accepted"], 8);
+    }
+
+    let bytes = 2 * 10 * 16384;
+
+    let cases = [
+        ("small_packets", 64, None),
+        ("large_packets", 65536, None),
+        ("full_duplex", 16384, Some((bytes, bytes))),
+        ("slow_client", 16384, Some((0, bytes))),
+        ("slow_upstream", 16384, Some((bytes, 0))),
+    ];
+
+    for i in 0..35 {
+        let file = format!("{:03}.json", i + 22);
+        let saved = fs::read(reports.join(&file))?;
+        let report: Value = serde_json::from_slice(&saved)?;
+        let (profile, size, transfer) = cases[i / 7];
+        let rows = &report["reports"];
+        let metrics = &rows[0]["metrics"];
+        assert_eq!(report["proxy_profile"], profile);
+        assert_eq!(report["driver_parameters"]["payload_bytes"], size);
+        assert_eq!(rows[1]["metrics"]["accepted"], 2);
+        assert_eq!(rows[2]["role"], "upstream");
+        assert_eq!(rows[2]["metrics"]["accepted"], 2);
+        assert!(html.contains(&file));
+        assert!(html.contains(profile));
+
+        if let Some((upload, download)) = transfer {
+            assert_eq!(metrics["uploaded_bytes"], upload);
+            assert_eq!(metrics["downloaded_bytes"], download);
+        } else {
+            assert_eq!(metrics["requests"], 20);
+        }
     }
 
     fs::remove_dir_all(dir)?;

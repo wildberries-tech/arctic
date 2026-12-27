@@ -21,17 +21,23 @@ to numbered JSON files. The runner also prints each JSON report to stdout. Build
 go to stderr. Failed measurements appear as errors, not zeroes. The runner finishes the remaining
 measurements and writes the HTML report before returning a nonzero exit status.
 
-## Machines and runs
+## Machines and scenarios
 
-- Each `[machines.NAME]` has a `role` (`loadgen`, `server` or `upstream`) and an `ssh` destination
+One file defines the machines for the whole suite. `[machines.loadgen]` generates traffic and
+`[machines.server]` runs both the echo server and the proxy. `[machines.upstream]` is required
+only when the proxy scenario is enabled. The section name assigns the role.
+
+- Each machine has an `ssh` destination
   (`user@host` or an OpenSSH config alias). Optional `ssh_port` and `identity_file` are passed
   to `ssh -p` and `ssh -i`. Configure keys and known hosts first. SSH runs in batch mode with normal
   host key verification. Use an absolute key path or configure it in `~/.ssh/config`.
 - `ip` is the data-plane address, independent of SSH. For TCP echo the server binds this address
   and the load generator connects to it directly. Allow the configured TCP port between machines.
   Use a private test network: the echo service does not authenticate clients.
-- Repeat `[[runs]]` to benchmark different machine pairs or loads. `server` and `loadgen` refer
-  to machine names. TCP echo does not use or contact an upstream. All runs are validated before building.
+- Configure workloads independently in `[scenarios.tcp_echo]` and `[scenarios.tcp_proxy]`.
+  A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
+  At least one scenario must be enabled. The example runs echo first and then proxy, producing
+  56 measurements in one report. The runner validates the configuration before building.
 - Remote hosts need a POSIX-compatible login shell, standard Linux utilities
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
   for Arctic, Tokio Uring, Monoio, Glommio and Compio. Ensure file descriptor and thread limits
@@ -39,14 +45,14 @@ measurements and writes the HTML report before returning a nonzero exit status.
 
 ## TCP echo comparison
 
-The following optional fields in each `[[runs]]` entry show the defaults.
+The following optional fields in `[scenarios.tcp_echo]` show the defaults.
 
 ```toml
 runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
 payload_bytes = [4096, 8192, 16384]
 ```
 
-Runs execute in TOML order. For each payload size (4, 8 and 16 KiB by default), the runner starts
+For each payload size (4, 8 and 16 KiB by default), the runner starts
 one fresh server per runtime in the listed order. The default matrix produces 21 measurements.
 Use a subset of runtimes or a single integer for `payload_bytes` to narrow the comparison.
 
@@ -63,5 +69,39 @@ Connection and thread setup are outside the timed interval. Throughput includes 
 counts payload in one direction. Mean and maximum RTT measure the time from the start of the write
 to the complete read, before verification, using the generator's clock.
 
-To exercise the full matrix locally on Linux, run `cargo test --features workers`. The integration
-test substitutes native worker binaries and local pipes for the cross-build and SSH transport.
+## Three-machine TCP proxy comparison
+
+Use `[scenarios.tcp_proxy]` in the same file. The load generator connects to the server on `port`.
+The server opens one connection per client to the upstream on `upstream_port`. Allow both paths
+on a private network. The remote services do not authenticate peers.
+
+The runner starts the upstream first, then the proxy, then the load generator. Only the proxy
+runtime varies. All seven runtimes use the same matched settings as TCP echo. The proxy forwards
+both directions concurrently with one reusable 16 KiB buffer per direction and propagates TCP
+half-closes. Each connection waits for a byte from the upstream before timing begins.
+
+| `profiles` entry | Application payload | Workload |
+| --- | ---: | --- |
+| `small_packets` | 64 B | One request at a time, echoed by the upstream |
+| `large_packets` | 64 KiB | Same exchange across multiple proxy reads and writes |
+| `full_duplex` | 16 KiB | Independent simultaneous streams in both directions |
+| `slow_client` | 16 KiB | Upstream sends continuously, client pauses before each read |
+| `slow_upstream` | 16 KiB | Client sends continuously, upstream pauses before each read |
+
+These are application message sizes, not TCP segment sizes. Omitting `profiles` and `runtimes`
+selects all 35 combinations. `requests_per_connection` counts round trips for the first two
+profiles and chunks per active direction for the others. `slow_read_us` defaults to 1000 µs
+per chunk. Use enough chunks to exceed socket buffering when testing backpressure. The example
+transfers 16 MiB per active stream. Socket I/O at the endpoints has a 10-second inactivity timeout.
+
+Request/response profiles report end-to-end RTT and throughput. Streaming profiles report upload,
+download, combined MiB/s and elapsed time instead of RTT. The receiver verifies chunk contents
+and order. Timing includes the start signal, duplex sender thread creation, data verification and
+the final acknowledgement from the upstream after it receives EOF. Control bytes are excluded
+from the byte counts. An inactive direction contributes zero bytes.
+
+## Local checks
+
+Run `cargo test --features workers` on Linux to exercise 21 echo and 35 proxy measurements.
+The integration test substitutes native binaries and local pipes for the cross-build and SSH
+transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.

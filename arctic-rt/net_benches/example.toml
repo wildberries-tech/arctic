@@ -1,25 +1,31 @@
-[machines.client]
-role = "loadgen"
+[machines.loadgen]
 ssh = "bench@client.example.org"
 
-[machines.echo]
-role = "server"
+[machines.server]
 ssh = "bench@server.example.org"
 ssh_port = 22
 # identity_file = "/home/me/.ssh/bench"
 ip = "10.0.0.2"
 
-[machines.backend]
-role = "upstream"
+# Required only for proxy benchmarks.
+[machines.upstream]
 ssh = "bench@backend.example.org"
 ip = "10.0.0.3"
 
-[[runs]]
-scenario = "tcp_echo"
-server = "echo"
-loadgen = "client"
+[scenarios.tcp_echo]
+enabled = true
 port = 9000
 connections = 8
-runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
-payload_bytes = [4096, 8192, 16384]
 requests_per_connection = 10000
+payload_bytes = [4096, 8192, 16384]
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+
+[scenarios.tcp_proxy]
+enabled = true
+port = 9000
+upstream_port = 9001
+connections = 8
+requests_per_connection = 1024
+slow_read_us = 1000
+profiles = ["small_packets", "large_packets", "full_duplex", "slow_client", "slow_upstream"]
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]

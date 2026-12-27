@@ -71,7 +71,7 @@ impl Session {
             child,
             output,
             binary: worker.binary,
-            role: machine.role,
+            role: worker.role,
         };
 
         let stdin = session.child.stdin.as_mut().context("missing SSH stdin")?;

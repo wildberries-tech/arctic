@@ -3,19 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Arctic · TCP echo comparison</title>
+  <title>Arctic · TCP runtime comparison</title>
   <style>{css | unescaped}</style>
 </head>
 <body>
   <header>
-    <h1>TCP echo · runtime comparison</h1>
-    <p>Matched profile · single-threaded executors · TCP_NODELAY · one outstanding request per connection</p>
+    <h1>TCP · runtime comparison</h1>
+    <p>Matched profile · single-threaded executors · TCP_NODELAY</p>
     <p>↑ Higher is better · ↓ Lower is better · Each chart starts at zero and scales independently.</p>
   </header>
   {{ for section in sections }}
   <section>
-    <h2>Run {section.number} · {section.size}</h2>
-    <p>{section.run.loadgen} → {section.run.server} · {section.run.connections} connections × {section.run.requests_per_connection} requests</p>
+    <h2>Run {section.number} · {{ if section.profile }}TCP proxy / {section.profile}{{ else }}TCP echo{{ endif }} · {section.size}</h2>
+    <p>loadgen → server{{ if section.profile }} → upstream{{ endif }} · {section.run.connections} connections × {section.run.requests_per_connection} {{ if section.streaming }}chunks per active direction{{ else }}requests{{ endif }}</p>
+    {{ if section.slow }}<p>Receiver delay per chunk: {section.run.slow_read_us} µs</p>{{ endif }}
     <div class="charts">
       {{ for plot in section.plots }}
       <figure><figcaption>{plot.title}</figcaption>{plot.svg | unescaped}</figure>
@@ -23,7 +24,7 @@
     </div>
     <div class="table">
       <table>
-        <thead><tr><th>Runtime / JSON</th>{{ for title in titles }}<th>{title}</th>{{ endfor }}</tr></thead>
+        <thead><tr><th>Runtime / JSON</th>{{ for title in section.titles }}<th>{title}</th>{{ endfor }}</tr></thead>
         <tbody>
         {{ for row in section.rows }}
           <tr><th><a href="{row.file}">{row.runtime}</a></th>

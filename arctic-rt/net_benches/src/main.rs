@@ -115,10 +115,11 @@ fn main() -> Result<()> {
         let path = dir.join(&file);
 
         eprintln!(
-            "{}/{} {:?} {} B -> {}",
+            "{}/{} {:?} {:?} {} B -> {}",
             i + 1,
             plans.len(),
             plan.runtime,
+            plan.profile,
             plan.payload_bytes,
             path.display()
         );
@@ -127,6 +128,7 @@ fn main() -> Result<()> {
             "run": config.runs[plan.run],
             "run_number": plan.run + 1,
             "runtime": plan.runtime,
+            "proxy_profile": plan.profile,
             "driver_parameters": plan.driver.params,
         });
 

@@ -38,5 +38,9 @@ name = "tcp-echo-server"
 required-features = ["workers"]
 
 [[bin]]
+name = "tcp-upstream"
+required-features = ["workers"]
+
+[[bin]]
 name = "tcp-echo-loadgen"
 required-features = ["workers"]
