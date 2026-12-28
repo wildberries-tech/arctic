@@ -3,18 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Arctic · TCP runtime comparison</title>
+  <title>Arctic · Network runtime comparison</title>
   <style>{css | unescaped}</style>
 </head>
 <body>
   <header>
-    <h1>TCP · runtime comparison</h1>
-    <p>Matched profile · single-threaded executors · TCP_NODELAY</p>
+    <h1>Network · runtime comparison</h1>
+    <p>Matched profile · single-threaded executors · TCP_NODELAY for TCP</p>
     <p>↑ Higher is better · ↓ Lower is better · Each chart starts at zero and scales independently.</p>
   </header>
   {{ for section in sections }}
   <section>
     <h2>Run {section.number} · {section.name}{{ if section.profile }} / {section.profile}{{ endif }} · {section.size}</h2>
+    {{ if section.udp }}
+    <p>loadgen → server · {section.run.clients} UDP clients × {section.run.requests_per_client} datagrams · {section.run.timeout_ms} ms timeout · no retries</p>
+    {{ else }}
     {{ if section.idle_ms }}
     <p>loadgen → server · {section.idle_ms} ms idle · sequential wake probes · CPU relative to one core</p>
     {{ else }}
@@ -24,6 +27,7 @@
     {{ if section.half_close }}<p>TTFB starts after the client shuts down writes. Responses begin only after EOF.</p>{{ endif }}
     {{ else }}
     <p>loadgen → server{{ if section.profile }} → upstream{{ endif }} · {section.run.connections} connections × {section.run.requests_per_connection} {{ if section.streaming }}chunks per active direction{{ else }}requests{{ endif }}</p>
+    {{ endif }}
     {{ endif }}
     {{ endif }}
     {{ if section.slow }}<p>Receiver delay per chunk: {section.run.slow_read_us} µs</p>{{ endif }}

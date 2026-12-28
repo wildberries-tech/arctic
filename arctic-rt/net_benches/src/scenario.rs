@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use net_benches::{
-    ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, TcpServer, Traffic, Upstream,
+    ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, TcpServer, Traffic, UdpLoad,
+    UdpServer, Upstream,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -182,6 +183,21 @@ pub struct TcpIdle {
     runtimes: Vec<Runtime>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpEcho {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    clients: usize,
+    requests_per_client: u32,
+    timeout_ms: u64,
+    #[serde(deserialize_with = "sizes")]
+    payload_bytes: Vec<usize>,
+    #[serde(default = "runtimes")]
+    runtimes: Vec<Runtime>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "scenario")]
 pub enum Scenario {
@@ -199,6 +215,8 @@ pub enum Scenario {
     Idle(TcpIdle),
     #[serde(rename = "tcp_abrupt")]
     Abrupt(TcpConnectionChurn),
+    #[serde(rename = "udp_echo")]
+    UdpEcho(UdpEcho),
 }
 
 fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Error> {
@@ -212,6 +230,7 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         tcp_half_close: Option<TcpHalfClose>,
         tcp_idle: Option<TcpIdle>,
         tcp_abrupt: Option<TcpConnectionChurn>,
+        udp_echo: Option<UdpEcho>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -243,6 +262,10 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
 
     if let Some(abrupt) = sections.tcp_abrupt.filter(|s| s.enabled) {
         runs.push(Scenario::Abrupt(abrupt));
+    }
+
+    if let Some(udp) = sections.udp_echo.filter(|s| s.enabled) {
+        runs.push(Scenario::UdpEcho(udp));
     }
 
     Ok(runs)
@@ -293,6 +316,79 @@ impl Config {
         Ok(plans)
     }
 
+    fn expand_udp<'a>(
+        &'a self,
+        run: usize,
+        spec: &UdpEcho,
+        plans: &mut Vec<Plan<'a>>,
+    ) -> Result<()> {
+        let server = &self.machines.server;
+        let address = server.endpoint(spec.port, Role::Server)?;
+        validate_list(&spec.runtimes, "runtime")?;
+        validate_list(&spec.payload_bytes, "UDP payload size")?;
+
+        ensure!(
+            (1..=1024).contains(&spec.clients),
+            "clients must be 1..=1024"
+        );
+
+        ensure!(
+            spec.requests_per_client > 0,
+            "requests_per_client must be positive"
+        );
+
+        ensure!(
+            (1..=60000).contains(&spec.timeout_ms),
+            "timeout_ms must be 1..=60000"
+        );
+
+        for &payload_bytes in &spec.payload_bytes {
+            ensure!(
+                (8..=65507).contains(&payload_bytes),
+                "UDP payload_bytes must be 8..=65507"
+            );
+
+            let load = UdpLoad {
+                address,
+                clients: spec.clients,
+                requests_per_client: spec.requests_per_client,
+                timeout_ms: spec.timeout_ms,
+                payload_bytes,
+            };
+
+            for &runtime in &spec.runtimes {
+                let service = UdpServer {
+                    address,
+                    runtime,
+                    payload_bytes,
+                };
+
+                plans.push(Plan {
+                    run,
+                    runtime,
+                    payload_bytes,
+                    profile: None,
+                    half_close: None,
+                    idle_ms: None,
+                    services: vec![Worker {
+                        role: Role::Server,
+                        machine: server,
+                        binary: "udp-echo-server",
+                        params: json!(service),
+                    }],
+                    driver: Worker {
+                        role: Role::Loadgen,
+                        machine: &self.machines.loadgen,
+                        binary: "udp-echo-loadgen",
+                        params: json!(load),
+                    },
+                });
+            }
+        }
+
+        Ok(())
+    }
+
     fn expand<'a>(
         &'a self,
         run: usize,
@@ -300,6 +396,7 @@ impl Config {
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
         let (port, connections, iterations, runtimes) = match scenario {
+            Scenario::UdpEcho(spec) => return self.expand_udp(run, spec, plans),
             Scenario::Echo(s) | Scenario::Streaming(s) => (
                 s.port,
                 s.connections,
@@ -444,6 +541,7 @@ impl Config {
             };
 
         match scenario {
+            Scenario::UdpEcho(spec) => return self.expand_udp(run, spec, plans),
             Scenario::Echo(echo) | Scenario::Streaming(echo) => {
                 validate_list(&echo.payload_bytes, "payload size")?;
 
@@ -562,6 +660,7 @@ mod tests {
         input["scenarios"]["tcp_half_close"]["enabled"] = false.into();
         input["scenarios"]["tcp_idle"]["enabled"] = false.into();
         input["scenarios"]["tcp_abrupt"]["enabled"] = false.into();
+        input["scenarios"]["udp_echo"]["enabled"] = false.into();
         let mut config: Config = input.try_into().expect("valid echo config");
         config.machines.upstream = None;
 
@@ -583,7 +682,7 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 126);
+        assert_eq!(plans.len(), 147);
         let echo = &plans[0];
 
         for plan in &plans[42..84] {
@@ -614,6 +713,9 @@ mod tests {
     }
 
     #[test_case("payload_bytes = 64", "payload_bytes = 0"; "empty abrupt echo")]
+    #[test_case("[64, 512, 1200]", "7"; "missing UDP header")]
+    #[test_case("[64, 512, 1200]", "65508"; "oversized UDP datagram")]
+    #[test_case("timeout_ms = 100", "timeout_ms = 0"; "no UDP timeout")]
     #[test_case("idle_ms = 5000", "idle_ms = 0"; "no idle time")]
     #[test_case("connections = 1000", "connections = 0"; "no idle sockets")]
     #[test_case("cycles_per_client = 256", "cycles_per_client = 0"; "empty churn")]

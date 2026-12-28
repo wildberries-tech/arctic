@@ -104,6 +104,22 @@ pub struct TcpServer {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct UdpServer {
+    pub address: SocketAddr,
+    pub runtime: Runtime,
+    pub payload_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct UdpLoad {
+    pub address: SocketAddr,
+    pub clients: usize,
+    pub requests_per_client: u32,
+    pub payload_bytes: usize,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct IdleLoad {
     pub address: SocketAddr,
     pub connections: usize,

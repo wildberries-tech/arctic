@@ -3,7 +3,7 @@
 #![cfg(feature = "workers")]
 
 use std::fs::{self, Permissions};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -24,6 +24,8 @@ printf '{"target":{"name":"tcp-echo-loadgen"},"executable":"%s"}\n' "$LOADGEN"
 printf '{"target":{"name":"tcp-upstream"},"executable":"%s"}\n' "$UPSTREAM"
 printf '{"target":{"name":"tcp-churn-loadgen"},"executable":"%s"}\n' "$CHURN"
 printf '{"target":{"name":"tcp-idle-loadgen"},"executable":"%s"}\n' "$IDLE"
+printf '{"target":{"name":"udp-echo-loadgen"},"executable":"%s"}\n' "$UDP_LOADGEN"
+printf '{"target":{"name":"udp-echo-server"},"executable":"%s"}\n' "$UDP_SERVER"
 "#,
         ),
         (
@@ -74,6 +76,11 @@ exec sh -c "$1"
     idle["connections"] = 32.into();
     idle["idle_ms"] = 50.into();
 
+    let udp_port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+    let udp = &mut config["scenarios"]["udp_echo"];
+    udp["port"] = i64::from(udp_port).into();
+    udp["requests_per_client"] = 10.into();
+    udp["timeout_ms"] = 1000.into();
     fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
@@ -84,6 +91,8 @@ exec sh -c "$1"
         .env("UPSTREAM", env!("CARGO_BIN_EXE_tcp-upstream"))
         .env("CHURN", env!("CARGO_BIN_EXE_tcp-churn-loadgen"))
         .env("IDLE", env!("CARGO_BIN_EXE_tcp-idle-loadgen"))
+        .env("UDP_LOADGEN", env!("CARGO_BIN_EXE_udp-echo-loadgen"))
+        .env("UDP_SERVER", env!("CARGO_BIN_EXE_udp-echo-server"))
         .args(["test.toml", "reports"])
         .output()?;
 
@@ -96,8 +105,10 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
-    assert_eq!(html.matches("<svg").count(), 72);
-    assert_eq!(html.matches("<section>").count(), 18);
+    assert_eq!(html.matches("<svg").count(), 84);
+    assert_eq!(html.matches("<section>").count(), 21);
+    assert_eq!(html.matches("UDP echo").count(), 3);
+    assert!(html.contains("Loss (%)"));
     assert!(html.contains("TCP abrupt connections"));
     assert!(html.contains("Resets/s"));
     assert!(html.contains("TCP idle"));
@@ -257,6 +268,22 @@ exec sh -c "$1"
         assert_eq!(roles[0]["metrics"]["completed_connections"], 80);
         assert_eq!(roles[1]["metrics"]["accepted"], 80);
         assert_eq!(roles[1]["metrics"]["resets"], 80);
+        assert!(html.contains(&file));
+    }
+
+    for i in 0..21 {
+        let file = format!("{:03}.json", 127 + i);
+        let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
+        let roles = report["reports"].as_array().context("missing UDP roles")?;
+        let driver = &roles[0]["metrics"];
+        let size = [64, 512, 1200][i / 7];
+        assert_eq!(report["run"]["scenario"], "udp_echo");
+        assert_eq!(report["driver_parameters"]["payload_bytes"], size);
+        assert_eq!(roles.len(), 2);
+        assert_eq!(driver["sent"], 80);
+        assert_eq!(driver["replies"], 80);
+        assert_eq!(driver["lost"], 0);
+        assert_eq!(roles[1]["metrics"]["echoed"], 80);
         assert!(html.contains(&file));
     }
 

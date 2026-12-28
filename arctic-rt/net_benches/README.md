@@ -24,7 +24,7 @@ measurements and writes the HTML report before returning a nonzero exit status.
 ## Machines and scenarios
 
 One file defines the machines for the whole suite. `[machines.loadgen]` generates traffic and
-`[machines.server]` runs both the echo server and the proxy. `[machines.upstream]` is required
+`[machines.server]` runs the TCP and UDP servers and the TCP proxy. `[machines.upstream]` is required
 only when the proxy scenario is enabled. The section name assigns the role.
 
 - Each machine has an `ssh` destination
@@ -36,10 +36,10 @@ only when the proxy scenario is enabled. The section name assigns the role.
   Use a private test network: the echo service does not authenticate clients.
 - Configure workloads independently in `[scenarios.tcp_echo]`, `[scenarios.tcp_streaming]`,
   `[scenarios.tcp_proxy]`, `[scenarios.tcp_connection_churn]`, `[scenarios.tcp_half_close]`
-    `[scenarios.tcp_idle]` and `[scenarios.tcp_abrupt]`.
+    `[scenarios.tcp_idle]`, `[scenarios.tcp_abrupt]` and `[scenarios.udp_echo]`.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
   At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
-  churn, half-close, idle and abrupt connections in that order, producing 126 measurements in
+  churn, half-close, idle, abrupt connections and UDP echo in that order, producing 147 measurements in
   one report. The runner validates the configuration before building.
 - Remote hosts need a POSIX-compatible login shell, standard Linux utilities
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
@@ -186,9 +186,30 @@ The server counts `ECONNRESET` separately from EOF and other errors. At shutdown
 two seconds for pending resets. The run fails unless accepted connections, observed resets and
 completed client cycles all match. The example generates 8 × 256 resets per runtime.
 
+## UDP echo
+
+`[scenarios.udp_echo]` uses only the load generator and server. Allow the UDP port on the private
+benchmark network. Do not expose the unauthenticated echo socket to the Internet. Each runtime
+uses the matched profile, one server socket and one sequential receive/send loop with a reusable
+buffer. The example compares 64, 512 and 1200 byte datagrams across all seven runtimes.
+`payload_bytes` accepts one size or a list from 8 to 65507 bytes. Keep the IP and UDP headers
+in mind when choosing sizes for the path MTU.
+
+Each of `clients` threads uses its own connected UDP socket and sends `requests_per_client`
+datagrams, one at a time. The first eight bytes identify the client and request. The client checks
+the entire reply and never retries. A missing echo or a round trip exceeding `timeout_ms` counts
+as loss. Old sequence numbers are ignored without extending the deadline. Invalid replies, socket
+errors, no successful replies or a client without replies for at least 10 seconds (or one timeout
+if longer) fail the measurement.
+
+The charts show verified replies/s, payload MiB/s per direction, mean RTT for successful replies
+and round-trip loss percentage. Timeouts reduce throughput. Loss does not distinguish a dropped
+request from a dropped or delayed reply. JSON also includes maximum RTT, sent, received, lost and
+stale counts, and the server's completed echo count.
+
 ## Local checks
 
 Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming, 42 proxy,
-7 connection churn, 21 half-close, 7 idle and 7 abrupt connection measurements.
+7 connection churn, 21 half-close, 7 idle, 7 abrupt connection and 21 UDP echo measurements.
 The integration test substitutes native binaries and local pipes for the cross-build and SSH
 transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.

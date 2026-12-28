@@ -34,6 +34,14 @@ workers = [
 ]
 
 [[bin]]
+name = "udp-echo-server"
+required-features = ["workers"]
+
+[[bin]]
+name = "udp-echo-loadgen"
+required-features = ["workers"]
+
+[[bin]]
 name = "tcp-echo-server"
 required-features = ["workers"]
 

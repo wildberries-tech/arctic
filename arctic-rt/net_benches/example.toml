@@ -71,3 +71,12 @@ connections = 8
 cycles_per_client = 256
 payload_bytes = 64
 runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+
+[scenarios.udp_echo]
+enabled = true
+port = 9004
+clients = 8
+requests_per_client = 10000
+timeout_ms = 100
+payload_bytes = [64, 512, 1200]
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]

@@ -13,6 +13,12 @@ use crate::scenario::{Config, Plan, Scenario};
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum Metrics {
+    UdpEcho {
+        replies_per_s: f64,
+        payload_bytes_per_s_each_way: f64,
+        mean_rtt_us: f64,
+        loss_percent: f64,
+    },
     Idle {
         verified_connections: u64,
         mean_wake_us: f64,
@@ -157,6 +163,17 @@ impl Metrics {
         const MIB: f64 = 1048576.;
 
         match *self {
+            Self::UdpEcho {
+                replies_per_s,
+                payload_bytes_per_s_each_way,
+                mean_rtt_us,
+                loss_percent,
+            } => [
+                replies_per_s,
+                payload_bytes_per_s_each_way / MIB,
+                mean_rtt_us,
+                loss_percent,
+            ],
             Self::Idle {
                 idle_cpu_percent,
                 rss_kib,
@@ -333,6 +350,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
         let scenario = &config.runs[plan.run];
 
         let name = match scenario {
+            Scenario::UdpEcho(_) => "UDP echo",
             Scenario::Echo(_) => "TCP echo",
             Scenario::Streaming(_) => "TCP streaming",
             Scenario::Proxy(_) => "TCP proxy",
@@ -354,7 +372,16 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             Some(ProxyProfile::SlowClient | ProxyProfile::SlowUpstream)
         );
 
-        let titles = if plan.idle_ms.is_some() {
+        let is_udp = matches!(scenario, Scenario::UdpEcho(_));
+
+        let titles = if is_udp {
+            [
+                "Replies/s ↑",
+                "MiB/s per direction ↑",
+                "Mean RTT (µs) ↓",
+                "Loss (%) ↓",
+            ]
+        } else if plan.idle_ms.is_some() {
             [
                 "Idle CPU (%) ↓",
                 "Server RSS (MiB) ↓",
@@ -430,7 +457,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),
-            "idle_ms": plan.idle_ms, "abrupt": is_abrupt,
+            "idle_ms": plan.idle_ms, "abrupt": is_abrupt, "udp": is_udp,
             "cycles": plan.driver.params["cycles_per_client"], "half_close": plan.half_close.is_some(),
             "plots": plots, "rows": data, "titles": titles,
         }));
@@ -484,6 +511,7 @@ mod tests {
         input["scenarios"]["tcp_half_close"]["enabled"] = false.into();
         input["scenarios"]["tcp_idle"]["enabled"] = false.into();
         input["scenarios"]["tcp_abrupt"]["enabled"] = false.into();
+        input["scenarios"]["udp_echo"]["enabled"] = false.into();
         input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
         input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
         let config: Config = input.try_into()?;
