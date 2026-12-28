@@ -36,6 +36,14 @@ requests_per_client = 10000
 timeout_ms = 100
 payload_bytes = [64, 512, 1200]
 
+[scenarios.tcp_provided_buffers]
+enabled = false
+port = 9020
+connections = 8
+requests_per_connection = 10000
+buffer_bytes = 16384
+payload_bytes = [64, 512, 4096]
+
 [scenarios.tcp_echo]
 enabled = true
 port = 9000

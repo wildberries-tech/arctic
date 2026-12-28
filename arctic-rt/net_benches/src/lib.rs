@@ -251,6 +251,31 @@ pub fn client_address(mut address: SocketAddr, index: usize) -> Result<SocketAdd
     Ok(address)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BufferMode {
+    Plain,
+    Provided,
+}
+
+impl BufferMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+
+            Self::Provided => "provided",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BufferServer {
+    pub address: SocketAddr,
+    pub connections: usize,
+    pub buffer_bytes: usize,
+    pub mode: BufferMode,
+}
+
 pub const SOCKET_TIMEOUT_SECS: u64 = 10;
 pub const TCP_BUFFER_BYTES: usize = 16 * 1024;
 pub const ARCTIC_BACKLOG: usize = 1024;

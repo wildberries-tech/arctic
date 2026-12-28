@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use net_benches::{ProxyProfile, Runtime, SendMode};
+use net_benches::{BufferMode, ProxyProfile, Runtime, SendMode};
 use plotters::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -137,6 +137,22 @@ pub fn udp_flow(
         delivered_bytes_per_s: delivered_per_s * size as f64,
         loss_percent: (sent - received) as f64 * 100. / sent as f64,
     })
+}
+
+pub fn validate_buffers(reports: &Value, size: usize) -> Result<()> {
+    let requests = reports[0]["metrics"]["requests"]
+        .as_u64()
+        .context("missing request count")?;
+
+    let server = &reports[1]["metrics"];
+
+    let bytes = requests
+        .checked_mul(size as u64)
+        .context("byte count overflow")?;
+
+    anyhow::ensure!(server["received_bytes"] == bytes, "incomplete TCP echo");
+
+    Ok(())
 }
 
 impl Metrics {
@@ -474,7 +490,12 @@ fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
             area.draw_text(&name, &text, (4, y + 3))?;
 
             let fill = match plan.feature {
-                Some(Feature::Send(SendMode::Send) | Feature::Recv) => RGBColor(95, 112, 130),
+                Some(
+                    Feature::Send(SendMode::Send)
+                    | Feature::Recv
+                    | Feature::Buffer(BufferMode::Plain),
+                ) => RGBColor(95, 112, 130),
+
                 _ => color(plan.runtime),
             };
 
@@ -567,6 +588,7 @@ fn render(
 
         let name = match scenario {
             Scenario::SendZc(_) => "TCP send vs send_zc",
+            Scenario::ProvidedBuffers(_) => "TCP receive buffers",
             Scenario::TcpMulti(_) => "TCP recv + send vs recv_multi + send",
             Scenario::UdpMulti(_) => "UDP recv + send vs recv_multi + send",
             Scenario::UdpEcho(_) => "UDP echo",
@@ -584,6 +606,7 @@ fn render(
 
         let is_abrupt = matches!(scenario, Scenario::Abrupt(_));
         let is_send = matches!(scenario, Scenario::SendZc(_));
+        let is_buffers = matches!(scenario, Scenario::ProvidedBuffers(_));
         let is_churn = is_abrupt || matches!(scenario, Scenario::ConnectionChurn(_));
         let is_streaming_echo = matches!(scenario, Scenario::Streaming(_) | Scenario::TcpMulti(_));
 
@@ -740,22 +763,19 @@ fn render(
         {
             let baseline = a.values();
             let current = b.values();
-
-            let mut deltas = Vec::new();
+            changes.push(format!("{} relative to {}", candidate.name(), base.name()));
 
             for (i, metric) in chart_titles.iter().enumerate() {
                 if baseline[i] > 0. {
                     let delta = 100. * (current[i] / baseline[i] - 1.);
-                    deltas.push(format!("{metric} {delta:+.2}%"));
+                    changes.push(format!("{metric} {delta:+.2}%"));
                 }
             }
-
-            changes.push(format!("{} relative to {}", candidate.name(), base.name()));
-            changes.extend(deltas);
         }
 
         sections.push(json!({
-            "changes": changes.join(" · "), "send": is_send, "multi": is_feature && !is_send,
+            "changes": changes.join(" · "), "send": is_send, "buffers": is_buffers, "multi": is_feature && !is_send && !is_buffers,
+            "receive_counters": is_feature && !is_send,
             "id": id, "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),

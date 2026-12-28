@@ -62,6 +62,10 @@ name = "multishot-server"
 required-features = ["workers"]
 
 [[bin]]
+name = "tcp-buffer-server"
+required-features = ["workers"]
+
+[[bin]]
 name = "tcp-send-server"
 required-features = ["workers"]
 

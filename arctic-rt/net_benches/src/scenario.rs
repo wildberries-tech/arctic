@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use net_benches::{
-    Burst, ChurnLoad, EchoLoad, HalfClose, IdleLoad, MultiServer, MultiWork, ProxyProfile, Runtime,
-    SendLoad, SendMode, TcpServer, Traffic, UdpFlow, UdpFlowServer, UdpLoad, UdpServer, Upstream,
-    client_address,
+    BufferMode, BufferServer, Burst, ChurnLoad, EchoLoad, HalfClose, IdleLoad, MultiServer,
+    MultiWork, ProxyProfile, Runtime, SendLoad, SendMode, TcpServer, Traffic, UdpFlow,
+    UdpFlowServer, UdpLoad, UdpServer, Upstream, client_address,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -261,6 +261,19 @@ pub struct UdpMulti {
     payload_bytes: Vec<usize>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidedBuffers {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    connections: usize,
+    requests_per_connection: u32,
+    pub buffer_bytes: usize,
+    #[serde(deserialize_with = "sizes")]
+    payload_bytes: Vec<usize>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "scenario")]
 pub enum Scenario {
@@ -292,6 +305,8 @@ pub enum Scenario {
     TcpMulti(TcpMulti),
     #[serde(rename = "udp_recv_multi")]
     UdpMulti(UdpMulti),
+    #[serde(rename = "tcp_provided_buffers")]
+    ProvidedBuffers(ProvidedBuffers),
 }
 
 impl Scenario {
@@ -325,6 +340,7 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         send_zc: Option<SendZc>,
         tcp_recv_multi: Option<TcpMulti>,
         udp_recv_multi: Option<UdpMulti>,
+        tcp_provided_buffers: Option<ProvidedBuffers>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -386,6 +402,10 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         runs.push(Scenario::UdpMulti(spec));
     }
 
+    if let Some(spec) = sections.tcp_provided_buffers.filter(|s| s.enabled) {
+        runs.push(Scenario::ProvidedBuffers(spec));
+    }
+
     Ok(runs)
 }
 
@@ -400,6 +420,7 @@ pub struct Worker<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
     Send(SendMode),
+    Buffer(BufferMode),
     Recv,
     RecvMulti,
 }
@@ -408,6 +429,7 @@ impl Feature {
     pub fn name(self) -> &'static str {
         match self {
             Self::Send(mode) => mode.name(),
+            Self::Buffer(mode) => mode.name(),
             Self::Recv => "recv",
             Self::RecvMulti => "recv_multi",
         }
@@ -512,6 +534,83 @@ impl Config {
                         machine: &self.machines.loadgen,
                         binary: "tcp-send-loadgen",
                         params,
+                    },
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn expand_buffers<'a>(
+        &'a self,
+        run: usize,
+        spec: &ProvidedBuffers,
+        plans: &mut Vec<Plan<'a>>,
+    ) -> Result<()> {
+        let address = self.machines.server.endpoint(spec.port, Role::Server)?;
+        let connections = spec.connections;
+        let buffer_bytes = spec.buffer_bytes;
+
+        ensure!(
+            (1..=64).contains(&connections),
+            "buffer comparison needs 1..=64 connections"
+        );
+
+        ensure!(
+            (2..=1048576).contains(&buffer_bytes),
+            "buffer_bytes must be 2..=1048576"
+        );
+
+        ensure!(
+            spec.requests_per_connection >= 2,
+            "at least two requests per connection required"
+        );
+
+        validate_list(&spec.payload_bytes, "TCP message size")?;
+
+        for &payload_bytes in &spec.payload_bytes {
+            ensure!(
+                (1..buffer_bytes).contains(&payload_bytes),
+                "messages must be nonempty and smaller than buffer_bytes"
+            );
+
+            let load = EchoLoad {
+                address,
+                connections,
+                payload_bytes,
+                requests_per_connection: spec.requests_per_connection,
+                streaming_echo: false,
+                traffic: None,
+            };
+
+            for mode in [BufferMode::Plain, BufferMode::Provided] {
+                let server = BufferServer {
+                    address,
+                    connections,
+                    buffer_bytes,
+                    mode,
+                };
+
+                plans.push(Plan {
+                    run,
+                    runtime: Runtime::Arctic,
+                    feature: Some(Feature::Buffer(mode)),
+                    payload_bytes,
+                    profile: None,
+                    half_close: None,
+                    idle_ms: None,
+                    services: vec![Worker {
+                        role: Role::Server,
+                        machine: &self.machines.server,
+                        binary: "tcp-buffer-server",
+                        params: json!(server),
+                    }],
+                    driver: Worker {
+                        role: Role::Loadgen,
+                        machine: &self.machines.loadgen,
+                        binary: "tcp-echo-loadgen",
+                        params: json!(load),
                     },
                 });
             }
@@ -850,6 +949,7 @@ impl Config {
             Scenario::TcpMulti(_) | Scenario::UdpMulti(_) => {
                 return self.expand_multi(run, scenario, plans);
             }
+            Scenario::ProvidedBuffers(spec) => return self.expand_buffers(run, spec, plans),
             Scenario::SendZc(spec) => return self.expand_send(run, spec, plans),
             Scenario::UdpEcho(spec) => return self.expand_udp(run, spec, plans),
             Scenario::Echo(s) | Scenario::Streaming(s) => (
@@ -1003,6 +1103,7 @@ impl Config {
             | Scenario::UdpBurst(_)
             | Scenario::TcpMulti(_)
             | Scenario::UdpMulti(_)
+            | Scenario::ProvidedBuffers(_)
             | Scenario::SendZc(_) => {
                 anyhow::bail!("unexpected scenario in TCP runtime planner")
             }
@@ -1138,10 +1239,13 @@ mod tests {
         assert_eq!(plans[0].driver.params["streaming_echo"], is_streaming);
     }
 
+    #[test_case("tcp_provided_buffers", "buffer_bytes", 0; "empty receive buffer")]
+    #[test_case("tcp_provided_buffers", "payload_bytes", 16384; "no room for incremental reads")]
+    #[test_case("tcp_provided_buffers", "requests_per_connection", 1; "no buffer reuse")]
     #[test_case("tcp_recv_multi", "payload_bytes", 0; "empty TCP chunk")]
     #[test_case("udp_recv_multi", "payload_bytes", 7; "short UDP datagram")]
     #[test_case("udp_recv_multi", "port", 65535; "UDP port range overflow")]
-    fn invalid_multi_configuration(section: &str, key: &str, value: i64) {
+    fn invalid_receive_configuration(section: &str, key: &str, value: i64) {
         let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
         let spec = &mut input["scenarios"][section];
         spec["enabled"] = true.into();

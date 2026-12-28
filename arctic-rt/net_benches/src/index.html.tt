@@ -10,7 +10,7 @@
   <header>
     {{ if feature }}
     <h1>Arctic · io_uring features</h1>
-    <p>Arctic only. Each pair changes one operation. Percentages show the change from the first row.</p>
+    <p>Arctic only. Each percentage shows the change relative to the named baseline.</p>
     {{ else }}<h1>Network · runtime comparison</h1>{{ endif }}
     <p>Matched profile · single-threaded executors · suite start {environment.timestamp} ms since Unix epoch</p>
     <p>↑ Higher is better · ↓ Lower is better · Each chart starts at zero and scales independently.</p>
@@ -75,6 +75,10 @@
     {{ if section.multi }}
     <p>Only receive changes. Both modes echo with ordinary send. A depleted buffer group ends the multishot request and triggers a new submission.</p>
     {{ endif }}
+    {{ if section.buffers }}
+    <p>Single-shot TCP echo · {section.run.buffer_bytes} B receive buffers · one outstanding request per client. Arctic uses recv with a reusable buffer or recv_provided with incremental buffers. Both paths use ordinary send.</p>
+    <p>The provided worker checks for two simultaneous views of one buffer before starting traffic.</p>
+    {{ endif }}
     {{ if section.changes }}<p><strong>{section.changes}</strong></p>{{ endif }}
     {{ if section.slow }}<p>Receiver delay per chunk: {section.run.slow_read_us} µs</p>{{ endif }}
     <details class="context">
@@ -95,14 +99,14 @@
         </tbody>
       </table></div>
     </details>
-    {{ if section.multi }}
+    {{ if section.receive_counters }}
     <div class="table"><table>
       <thead><tr><th>Operation</th><th>Submissions</th><th>Successful receives</th><th>ENOBUFS</th></tr></thead>
       <tbody>{{ for row in section.rows }}{{ if row.counters }}
         <tr><th>{row.runtime}</th><td>{row.counters.submissions}</td><td>{row.counters.results}</td><td>{row.counters.buffer_exhaustions}</td></tr>
       {{ endif }}{{ endfor }}</tbody>
     </table></div>
-    <p>Counts exclude sends. Submissions include outstanding requests at shutdown.</p>
+    <p>Counts exclude sends. {{ if section.buffers }}Submissions include EOF and retries. Successful receives count only data reads.{{ else }}Submissions include outstanding requests at shutdown.{{ endif }}</p>
     {{ endif }}
     <div class="charts">
       {{ for plot in section.plots }}

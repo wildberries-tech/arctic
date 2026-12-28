@@ -99,20 +99,22 @@ fn execute(
 
     let driver = driver.finish();
 
-    if matches!(plan.feature, Some(Feature::Send(_))) {
-        let sender = services.pop().context("missing TCP sender")?;
+    let is_finite = matches!(plan.feature, Some(Feature::Send(_) | Feature::Buffer(_)));
 
-        // On success the sender exits after the last buffer release, not on SSH EOF.
+    if is_finite {
+        let server = services.pop().context("missing TCP server")?;
+
+        // These workers report after completing all streams, not on SSH EOF.
         let report = if driver.is_ok() {
-            sender.finish()
+            server.finish()
         } else {
-            sender.stop()
+            server.stop()
         };
 
         if let Ok(report) = &report
             && let Some(error) = report["metrics"]["error"].as_str()
         {
-            anyhow::bail!("TCP sender: {error}");
+            anyhow::bail!("TCP server: {error}");
         }
 
         return Ok(json!([driver?, report?]));
@@ -214,6 +216,10 @@ fn main() -> Result<()> {
 
                     report["summary"] = json!(summary);
                     return Ok(summary);
+                }
+
+                if matches!(plan.feature, Some(Feature::Buffer(_))) {
+                    report::validate_buffers(&report["reports"], plan.payload_bytes)?;
                 }
 
                 let metrics = Metrics::read(&report["reports"], scenario)?;

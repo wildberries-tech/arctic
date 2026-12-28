@@ -32,6 +32,7 @@ printf '{"target":{"name":"bench-info"},"executable":"%s"}\n' "$INFO"
 printf '{"target":{"name":"tcp-send-server"},"executable":"%s"}\n' "$SEND_SERVER"
 printf '{"target":{"name":"tcp-send-loadgen"},"executable":"%s"}\n' "$SEND_LOADGEN"
 printf '{"target":{"name":"multishot-server"},"executable":"%s"}\n' "$MULTI"
+printf '{"target":{"name":"tcp-buffer-server"},"executable":"%s"}\n' "$BUFFERS"
 "#,
         ),
         (
@@ -121,6 +122,14 @@ exec sh -c "$1"
     udp["payload_bytes"] = 1200.into();
     udp["timeout_ms"] = 1000.into();
 
+    let buffers = &mut config["scenarios"]["tcp_provided_buffers"];
+    buffers["enabled"] = true.into();
+    buffers["port"] = i64::from(port).into();
+    buffers["connections"] = 2.into();
+    buffers["requests_per_connection"] = 32.into();
+    buffers["buffer_bytes"] = 4096.into();
+    buffers["payload_bytes"] = vec![64, 1200].into();
+
     fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
@@ -139,6 +148,7 @@ exec sh -c "$1"
         .env("SEND_SERVER", env!("CARGO_BIN_EXE_tcp-send-server"))
         .env("SEND_LOADGEN", env!("CARGO_BIN_EXE_tcp-send-loadgen"))
         .env("MULTI", env!("CARGO_BIN_EXE_multishot-server"))
+        .env("BUFFERS", env!("CARGO_BIN_EXE_tcp-buffer-server"))
         .args(["test.toml", "reports"])
         .output()?;
 
@@ -466,7 +476,12 @@ exec sh -c "$1"
     assert!(!features.contains("Runtime · tokio"));
     assert!(features.contains("Runtime · arctic-rt"));
     assert_eq!(features.matches("send_zc relative to send").count(), 2);
-    assert_eq!(features.matches("<svg").count(), 12);
+    assert_eq!(features.matches("<svg").count(), 20);
+
+    assert!(!features.contains("incremental relative to"));
+
+    assert_eq!(features.matches("provided relative to plain").count(), 2);
+    assert!(!html.contains("TCP receive buffers"));
 
     for (index, mode) in ["send", "send_zc", "send", "send_zc"].iter().enumerate() {
         let file = format!("{}.json", 211 + index);
@@ -498,6 +513,25 @@ exec sh -c "$1"
             assert_eq!(report["run"]["scenario"], scenario);
             assert!(server["submissions"].as_u64().is_some_and(|n| n > 0));
             assert!(server["results"].as_u64().is_some_and(|n| n >= 64));
+        }
+    }
+
+    for (first, size) in [(219, 64), (221, 1200)] {
+        for (i, mode) in ["plain", "provided"].iter().enumerate() {
+            let file = format!("{}.json", first + i);
+            let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
+            let server = &report["reports"][1]["metrics"];
+            assert!(features.contains(&file));
+            assert_eq!(report["operation"], *mode);
+            assert_eq!(server["received_bytes"], 64 * size);
+            let reads = server["results"].as_u64().context("missing read count")?;
+
+            let retries = server["buffer_exhaustions"]
+                .as_u64()
+                .context("missing retry count")?;
+
+            assert!(reads >= 64);
+            assert_eq!(server["submissions"], reads + retries + 2);
         }
     }
 

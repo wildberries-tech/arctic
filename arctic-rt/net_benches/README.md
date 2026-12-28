@@ -141,6 +141,24 @@ submissions and nonempty receives. These are operation counts, not syscall count
 An outstanding request at shutdown counts as a submission. A reduction in submissions does
 not necessarily improve end-to-end throughput.
 
+## Arctic io_uring features · TCP receive buffers
+
+Enable `[scenarios.tcp_provided_buffers]` to compare `Op::recv` with a reusable application
+buffer (`plain`) against `Op::recv_provided` with Arctic-managed incremental buffers
+(`provided`). Both modes use single-shot receives and the same `Op::send` loop. Each client
+verifies its echo before sending another request.
+
+Incremental consumption requires Linux 6.12 or newer. Before reporting READY, the `provided`
+worker checks that two short reads return simultaneous views of the same provided buffer.
+This probe runs outside the measurement in a separate buffer size class. If Arctic falls back
+to ordinary provided buffers, the worker reports an error instead of timing the fallback.
+
+Set `connections` to 1–64, `requests_per_connection` to at least 2, `buffer_bytes` to 2–1048576
+and `payload_bytes` to one or more positive message sizes smaller than the buffer. The example
+uses 64, 512 and 4096 B requests with a 16 KiB buffer. A message can span multiple receives.
+The report shows receive submissions, nonempty reads and `ENOBUFS` retries. Submissions include
+the final EOF read on each stream.
+
 ## TCP echo comparison
 
 The following optional fields in `[scenarios.tcp_echo]` show the defaults.
