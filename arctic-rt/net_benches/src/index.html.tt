@@ -9,9 +9,35 @@
 <body>
   <header>
     <h1>Network · runtime comparison</h1>
-    <p>Matched profile · single-threaded executors · TCP_NODELAY for TCP</p>
+    <p>Matched profile · single-threaded executors · suite start {environment.timestamp} ms since Unix epoch</p>
     <p>↑ Higher is better · ↓ Lower is better · Each chart starts at zero and scales independently.</p>
   </header>
+  <aside class="context" id="environment">
+    <h2>Test environment</h2>
+    <p>Sampled on the worker hosts before the suite. Limits and CPU affinity apply to the probe's SSH session. A dash means not applicable or not reported.</p>
+    <details>
+      <summary>Worker build and runtime versions</summary>
+      <table><tbody>
+        {{ for field in environment.build }}
+        <tr><th>{field.name}</th><td>{field.value}</td></tr>
+        {{ endfor }}
+      </tbody></table>
+    </details>
+    {{ for group in environment.groups }}
+    <details{{ if @first }} open{{ endif }}>
+      <summary>{group.title}</summary>
+      <div class="table"><table>
+        <thead><tr><th>Parameter</th>{{ for role in environment.roles }}<th>{role}</th>{{ endfor }}</tr></thead>
+        <tbody>
+          {{ for field in group.rows }}
+          <tr><th>{field.name}</th>{{ for value in field.values }}<td>{value}</td>{{ endfor }}</tr>
+          {{ endfor }}
+        </tbody>
+      </table></div>
+    </details>
+    {{ endfor }}
+    <p>Kernel values use Linux sysctl units. Buffer sizes are in bytes, tcp_mem and udp_mem in pages. Interface selection uses local addresses and route source hints, not packet tracing.</p>
+  </aside>
   {{ for section in sections }}
   <section>
     <h2>Run {section.number} · {section.name}{{ if section.profile }} / {section.profile}{{ endif }} · {section.size}</h2>
@@ -36,6 +62,24 @@
     {{ endif }}
     {{ endif }}
     {{ if section.slow }}<p>Receiver delay per chunk: {section.run.slow_read_us} µs</p>{{ endif }}
+    <details class="context">
+      <summary>{section.protocol} socket settings and startup samples</summary>
+      <p><a href="#environment">Machines, build and kernel settings</a> · Socket buffer sizes below are in bytes.</p>
+      <table><tbody>
+        {{ for field in section.settings }}<tr><th>{field.name}</th><td>{field.value}</td></tr>{{ endfor }}
+      </tbody></table>
+      <p>getsockopt before timing. TCP listeners are not established streams. Autotuning can change buffer sizes later. No sampling inside timed connection cycles.</p>
+      <div class="table"><table>
+        <thead><tr><th>Runtime</th><th>Role</th><th>Socket</th><th>Observed options</th></tr></thead>
+        <tbody>
+          {{ for row in section.rows }}
+          {{ for sample in row.samples }}
+          <tr><th>{row.runtime}</th><td>{sample.role}</td><td>{sample.kind}</td><td>{sample.options}</td></tr>
+          {{ endfor }}
+          {{ endfor }}
+        </tbody>
+      </table></div>
+    </details>
     <div class="charts">
       {{ for plot in section.plots }}
       <figure><figcaption>{plot.title}</figcaption>{plot.svg | unescaped}</figure>

@@ -5,8 +5,8 @@ use std::thread::{self, Builder};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
-use net_benches::UdpLoad;
 use net_benches::traffic::{TIMEOUT, run_loadgen, wait_for_start};
+use net_benches::{UdpLoad, sockets};
 use serde_json::{Value, json};
 
 #[derive(Debug, Default)]
@@ -30,6 +30,7 @@ fn run(load: UdpLoad) -> Result<Value> {
     let timeout = Duration::from_millis(load.timeout_ms);
     let (ready, waiting) = mpsc::channel();
     let mut total = Sample::default();
+    let mut settings = Value::Null;
 
     let elapsed = thread::scope(|scope| -> Result<Duration> {
         let mut workers = Vec::with_capacity(load.clients);
@@ -44,6 +45,11 @@ fn run(load: UdpLoad) -> Result<Value> {
             socket.connect(load.address)?;
             socket.set_read_timeout(Some(timeout))?;
             socket.set_write_timeout(Some(TIMEOUT))?;
+
+            if id == 0 {
+                settings = sockets::client(&socket, libc::IPPROTO_UDP);
+            }
+
             let ready = ready.clone();
 
             let worker = Builder::new().spawn_scoped(scope, move || -> Result<_> {
@@ -154,6 +160,7 @@ fn run(load: UdpLoad) -> Result<Value> {
     ensure!(total.replies > 0, "no valid UDP replies");
 
     Ok(json!({
+        "socket": settings,
         "sent": sent,
         "replies": total.replies,
         "lost": lost,

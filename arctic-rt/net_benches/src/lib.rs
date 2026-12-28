@@ -199,6 +199,13 @@ pub struct UdpFlowServer {
     pub flow: UdpFlow,
 }
 
+pub const SOCKET_TIMEOUT_SECS: u64 = 10;
+pub const TCP_BUFFER_BYTES: usize = 16 * 1024;
+pub const ARCTIC_BACKLOG: usize = 1024;
+
+#[cfg(feature = "workers")]
+pub mod sockets;
+
 #[cfg(feature = "workers")]
 pub mod udp_flow;
 

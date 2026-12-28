@@ -5,8 +5,8 @@ use std::thread::{self, Builder};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
-use net_benches::EchoLoad;
 use net_benches::traffic::{TIMEOUT, configure, run_loadgen, wait_for_start};
+use net_benches::{EchoLoad, sockets};
 use serde_json::{Value, json};
 
 fn main() -> Result<()> {
@@ -37,6 +37,10 @@ fn run(load: EchoLoad) -> Result<Value> {
             ensure!(ready == *b"R", "invalid upstream handshake");
         }
     }
+
+    let socket = streams
+        .first()
+        .map(|s| sockets::client(s, libc::IPPROTO_TCP));
 
     let proxy_stream = load.traffic.filter(|t| t.profile.is_streaming());
     let (ready, waiting) = mpsc::channel();
@@ -165,6 +169,7 @@ fn run(load: EchoLoad) -> Result<Value> {
 
         return Ok(json!({
             "elapsed_s": seconds,
+            "socket": socket,
             "uploaded_bytes": uploaded,
             "downloaded_bytes": downloaded,
             "upload_bytes_per_s": uploaded as f64 / seconds,
@@ -173,6 +178,7 @@ fn run(load: EchoLoad) -> Result<Value> {
     }
 
     Ok(json!({
+        "socket": socket,
         "requests": count,
         "elapsed_s": seconds,
         "requests_per_s": count as f64 / seconds,

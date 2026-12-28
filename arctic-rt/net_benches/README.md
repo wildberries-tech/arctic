@@ -21,6 +21,37 @@ to numbered JSON files. The runner also prints each JSON report to stdout. Build
 go to stderr. Failed measurements appear as errors, not zeroes. The runner finishes the remaining
 measurements and writes the HTML report before returning a nonzero exit status.
 
+## Report context
+
+Before traffic starts, the runner deploys `bench-info` once per participating role over the same
+SSH transport. No Rust installation or additional host utilities are required. The HTML environment
+panel compares machines and Linux kernel settings side by side. Each workload has a separate
+socket panel. Each numbered JSON file includes `context` with the worker build, only the roles
+in that measurement, their data-plane parameters, common and protocol-specific sysctls and the
+socket settings requested by the benchmark. Times are Unix milliseconds on the orchestrator.
+
+The worker build records the compiler identified by Cargo's `RUSTC -vV`, target, target features,
+profile, optimization and debug settings, matched executor settings and runtime versions resolved
+in `Cargo.lock`. These describe the worker build, not a compiler installed on the remote host.
+
+Linux snapshots include CPU topology and affinity, RAM, OS, kernel, glibc, NUMA, governor,
+resource limits, cgroup v2 settings where visible and network interfaces. The probe reads driver,
+PCI IDs, link speed, MTU, queues, RX/TX rings and offloads (including GRO, GSO and TSO) using
+sysfs and read-only Linux ioctls. It does not require the `ethtool` command. Interface selection
+uses configured IP addresses and route-selected source addresses, not the SSH connection.
+Loopback is identified explicitly. Policy routing, tunnels, bonding and virtual networks can hide
+the physical NIC. Missing files and unsupported values are marked unavailable. A failed probe is
+reported without preventing the measurements. This is a pre-suite snapshot, not continuous
+monitoring. Limits can differ between SSH sessions. Review the report before publishing it, as it
+contains benchmark IPs and host configuration. SSH destinations and private key paths are omitted.
+
+The `socket` object in a role's metrics contains a startup `getsockopt` sample when available.
+This is a TCP listener on the server and upstream, a representative established client socket
+for long-lived TCP workloads, or a UDP socket. For churn, half-close and abrupt clients, socket
+creation is timed so the runner reports the configured options without probing those connections.
+Listener values do not describe the buffers of accepted streams. Linux can autotune TCP buffers
+and the reported socket buffer sizes include kernel accounting. No probes run in transfer loops.
+
 ## Machines and scenarios
 
 One file defines the machines for the whole suite. `[machines.loadgen]` generates or receives traffic and

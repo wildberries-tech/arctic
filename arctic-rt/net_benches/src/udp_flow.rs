@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use serde_json::json;
 
-use crate::{Burst, UdpFlow};
+use crate::{Burst, UdpFlow, sockets};
 
 #[derive(Debug)]
 struct SequenceSet {
@@ -75,6 +75,9 @@ pub async fn run(
 
     let bursts = flow.burst.map(|b| b.count(flow.datagrams)).transpose()?;
 
+    let socket = sockets::bound(libc::IPPROTO_UDP);
+    let receiver_socket = socket.clone();
+
     Builder::new().spawn(move || {
         let _ = io::stdin().read(&mut [0]);
 
@@ -85,6 +88,7 @@ pub async fn run(
         let received = RECEIVED.load(Ordering::Acquire);
 
         let mut report = json!({
+            "socket": receiver_socket,
             "received": received,
             "lost": u64::from(flow.datagrams) - received,
             "duplicates": DUPLICATES.load(Ordering::Relaxed),
@@ -123,7 +127,7 @@ pub async fn run(
         }
 
         let seconds = start.elapsed().as_secs_f64();
-        let report = json!({"sent": flow.datagrams, "send_s": seconds});
+        let report = json!({"sent": flow.datagrams, "send_s": seconds, "socket": socket});
         writeln!(io::stdout(), "{report}")?;
         return Ok(());
     }

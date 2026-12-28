@@ -19,12 +19,44 @@ p {
     color: #536679;
 }
 
+aside,
 section {
     margin: 2rem 0;
     padding: 1.5rem;
     border-radius: 1rem;
     background: white;
     break-inside: avoid;
+}
+
+details {
+    margin: 0.75rem 0;
+}
+
+summary {
+    color: #006d78;
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.context table {
+    margin: 0.75rem 0;
+    font-size: 0.9rem;
+}
+
+.context th,
+.context td {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
+    vertical-align: top;
+}
+
+.context .table table {
+    min-width: 660px;
+}
+
+.context tr:nth-child(even) {
+    background: #f2f6fa;
 }
 
 .charts {

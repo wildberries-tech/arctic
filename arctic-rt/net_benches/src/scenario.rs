@@ -10,7 +10,7 @@ use net_benches::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Loadgen,
@@ -24,7 +24,7 @@ pub struct Machine {
     pub ssh: String,
     pub ssh_port: Option<u16>,
     pub identity_file: Option<PathBuf>,
-    ip: Option<IpAddr>,
+    pub ip: Option<IpAddr>,
 }
 
 impl Machine {
@@ -251,6 +251,10 @@ pub enum Scenario {
 }
 
 impl Scenario {
+    pub fn is_udp(&self) -> bool {
+        matches!(self, Self::UdpEcho(_)) || self.udp_flow().is_some()
+    }
+
     pub fn udp_flow(&self) -> Option<&UdpStream> {
         match self {
             Self::UdpSend(spec) | Self::UdpReceive(spec) | Self::UdpBurst(spec) => Some(spec),

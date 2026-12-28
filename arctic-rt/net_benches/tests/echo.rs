@@ -28,6 +28,7 @@ printf '{"target":{"name":"udp-echo-loadgen"},"executable":"%s"}\n' "$UDP_LOADGE
 printf '{"target":{"name":"udp-echo-server"},"executable":"%s"}\n' "$UDP_SERVER"
 printf '{"target":{"name":"udp-flow-loadgen"},"executable":"%s"}\n' "$FLOW_LOADGEN"
 printf '{"target":{"name":"udp-flow-server"},"executable":"%s"}\n' "$FLOW_SERVER"
+printf '{"target":{"name":"bench-info"},"executable":"%s"}\n' "$INFO"
 "#,
         ),
         (
@@ -109,6 +110,7 @@ exec sh -c "$1"
         .env("UDP_SERVER", env!("CARGO_BIN_EXE_udp-echo-server"))
         .env("FLOW_LOADGEN", env!("CARGO_BIN_EXE_udp-flow-loadgen"))
         .env("FLOW_SERVER", env!("CARGO_BIN_EXE_udp-flow-server"))
+        .env("INFO", env!("CARGO_BIN_EXE_bench-info"))
         .args(["test.toml", "reports"])
         .output()?;
 
@@ -121,6 +123,26 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
+
+    for label in [
+        "Test environment",
+        "rustc ",
+        "Kernel release",
+        "CPU model",
+        "RAM",
+        "Interface",
+        "net.ipv4.tcp_congestion_control",
+        "net.ipv4.udp_rmem_min",
+        "SO_RCVBUF=",
+        "SO_LINGER",
+        "TCP listener",
+        "UDP socket",
+        "upstream",
+    ] {
+        assert!(html.contains(label), "missing environment field {label}");
+    }
+
+    assert!(!html.contains("bench@"));
     assert_eq!(html.matches("<svg").count(), 120);
     assert_eq!(html.matches("<section>").count(), 30);
     assert_eq!(html.matches("UDP burst").count(), 3);
@@ -153,6 +175,28 @@ exec sh -c "$1"
         let expected_size = [4096, 8192, 16384][i / 7];
         assert!(html.contains(&file));
         assert_eq!(report["driver_parameters"]["payload_bytes"], expected_size);
+        let context = &report["context"];
+        let machines = &context["machines"];
+        let server = &machines["server"];
+
+        let rustc = context["build"]["rustc"]
+            .as_str()
+            .context("missing rustc")?;
+
+        assert!(rustc.starts_with("rustc "));
+        assert_eq!(server["network"]["Interface"], "lo");
+        assert!(server["network"]["lo GRO"].is_string());
+        assert!(server["system"]["Kernel release"].is_string());
+        assert!(server["sysctls"]["net.ipv4.tcp_rmem"].is_string());
+        assert!(server["sysctls"].get("net.ipv4.udp_mem").is_none());
+        assert!(machines.get("upstream").is_none());
+        assert!(!context.to_string().contains("bench@"));
+
+        let client = &report["reports"][0]["metrics"]["socket"];
+        let listener = &report["reports"][1]["metrics"]["socket"];
+        assert_eq!(client["TCP_NODELAY"], 1);
+        assert_eq!(listener["sample"], "TCP listener");
+        assert!(listener["SO_RCVBUF"].is_number());
         assert_eq!(report["reports"][0]["metrics"]["requests"], 80);
         assert_eq!(report["reports"][1]["metrics"]["accepted"], 8);
     }
@@ -190,6 +234,9 @@ exec sh -c "$1"
         let (profile, size, transfer) = cases[i / 7];
         let rows = &report["reports"];
         let metrics = &rows[0]["metrics"];
+        let upstream = &report["context"]["machines"]["upstream"];
+        assert_eq!(upstream["network"]["Interface"], "lo");
+        assert_eq!(upstream["worker"], "tcp-upstream");
         assert_eq!(report["proxy_profile"], profile);
         assert_eq!(report["driver_parameters"]["payload_bytes"], size);
         assert_eq!(rows[1]["metrics"]["accepted"], 2);
@@ -299,6 +346,10 @@ exec sh -c "$1"
         let roles = report["reports"].as_array().context("missing UDP roles")?;
         let driver = &roles[0]["metrics"];
         let size = [64, 512, 1200][i / 7];
+        let sysctls = &report["context"]["machines"]["server"]["sysctls"];
+        assert!(sysctls["net.ipv4.udp_rmem_min"].is_string());
+        assert!(sysctls.get("net.ipv4.tcp_rmem").is_none());
+        assert_eq!(roles[1]["metrics"]["socket"]["sample"], "UDP socket");
         assert_eq!(report["run"]["scenario"], "udp_echo");
         assert_eq!(report["driver_parameters"]["payload_bytes"], size);
         assert_eq!(roles.len(), 2);
@@ -329,6 +380,8 @@ exec sh -c "$1"
             assert_eq!(report["driver_parameters"]["payload_bytes"], size);
             assert_eq!(roles.len(), 2);
             assert_eq!(roles[0]["role"], source);
+            assert!(roles[0]["metrics"]["socket"]["SO_SNDBUF"].is_number());
+            assert!(roles[1]["metrics"]["socket"]["SO_RCVBUF"].is_number());
             assert_eq!(roles[1]["role"], destination);
             assert_eq!(roles[0]["metrics"]["sent"], 32);
             assert_eq!(roles[1]["metrics"]["received"], 32);

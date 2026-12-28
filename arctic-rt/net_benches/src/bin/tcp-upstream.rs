@@ -5,7 +5,7 @@ use std::thread::Builder;
 
 use anyhow::{Result, ensure};
 use net_benches::traffic::{PendingRequest, configure};
-use net_benches::{HalfClose, ProxyProfile, Traffic, Upstream, parameters};
+use net_benches::{HalfClose, ProxyProfile, Traffic, Upstream, parameters, sockets};
 use serde_json::json;
 
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
@@ -13,6 +13,7 @@ static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 fn main() -> Result<()> {
     let Upstream { address, traffic } = parameters()?;
     let listener = TcpListener::bind(address)?;
+    let socket = sockets::bound(libc::IPPROTO_TCP);
 
     Builder::new().spawn(move || {
         for incoming in listener.incoming() {
@@ -42,7 +43,7 @@ fn main() -> Result<()> {
     io::stdout().flush()?;
 
     let _ = io::stdin().read(&mut [0])?;
-    let report = json!({"accepted": ACCEPTED.load(Ordering::Relaxed)});
+    let report = json!({"accepted": ACCEPTED.load(Ordering::Relaxed), "socket": socket});
     writeln!(io::stdout(), "{report}")?;
     Ok(())
 }

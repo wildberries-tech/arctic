@@ -1,0 +1,270 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::Result;
+use net_benches::{ARCTIC_BACKLOG, SOCKET_TIMEOUT_SECS, TCP_BUFFER_BYTES};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::remote::Session;
+use crate::scenario::{Config, Plan, Role, Scenario, Worker};
+
+pub const PROBE: &str = "bench-info";
+type Fields = BTreeMap<String, String>;
+
+#[derive(Debug, Default, Deserialize)]
+struct Snapshot {
+    build: Fields,
+    system: Fields,
+    network: Fields,
+    common: Fields,
+    tcp: Fields,
+    udp: Fields,
+}
+
+#[derive(Debug, Default)]
+pub struct Environment {
+    timestamp_ms: u128,
+    build: Fields,
+    machines: BTreeMap<Role, Snapshot>,
+}
+
+fn workers<'a>(plan: &'a Plan<'_>) -> impl Iterator<Item = &'a Worker<'a>> {
+    std::iter::once(&plan.driver).chain(&plan.services)
+}
+
+fn probe(worker: Worker<'_>, binary: &Path) -> Result<Snapshot> {
+    let mut report = Session::start(&worker, binary)?.finish()?;
+    Ok(serde_json::from_value(report["metrics"].take())?)
+}
+
+impl Environment {
+    pub fn collect(plans: &[Plan<'_>], config: &Config, binary: &Path, timestamp_ms: u128) -> Self {
+        let mut machines = BTreeMap::new();
+
+        for worker in plans.iter().flat_map(workers) {
+            machines.insert(worker.role, worker.machine);
+        }
+
+        let mut env = Self {
+            timestamp_ms,
+            ..Self::default()
+        };
+
+        for (&role, &machine) in &machines {
+            let peers: Vec<_> = match role {
+                Role::Server => [Role::Loadgen, Role::Upstream].as_slice(),
+                Role::Loadgen | Role::Upstream => [Role::Server].as_slice(),
+            }
+            .iter()
+            .filter_map(|peer| machines.get(peer)?.ip)
+            .collect();
+
+            let worker = Worker {
+                role,
+                machine,
+                binary: PROBE,
+                params: json!({"local": machine.ip, "peers": peers}),
+            };
+
+            let mut snapshot = probe(worker, binary).unwrap_or_else(|error| {
+                eprintln!("{role:?} environment unavailable: {error:#}");
+                let mut snapshot = Snapshot::default();
+                snapshot.system.insert("Probe".into(), "unavailable".into());
+                snapshot
+            });
+
+            if let Some(ip) = machine.ip {
+                snapshot
+                    .network
+                    .insert("Configured data IP".into(), ip.to_string());
+            }
+
+            if env.build.is_empty() {
+                env.build = std::mem::take(&mut snapshot.build);
+            }
+
+            let mut scenarios = plans
+                .iter()
+                .filter(|plan| workers(plan).any(|w| w.role == role))
+                .map(|plan| &config.runs[plan.run]);
+
+            if !scenarios.clone().any(Scenario::is_udp) {
+                snapshot.udp.clear();
+            }
+
+            if scenarios.all(Scenario::is_udp) {
+                snapshot.tcp.clear();
+            }
+
+            env.machines.insert(role, snapshot);
+        }
+
+        if env.build.is_empty() {
+            env.build.insert(
+                "rustc".into(),
+                "unavailable (no successful worker probe)".into(),
+            );
+        }
+
+        env
+    }
+
+    pub fn measurement(&self, plan: &Plan<'_>, scenario: &Scenario) -> Value {
+        let mut machines = BTreeMap::new();
+
+        for worker in workers(plan) {
+            let Some(machine) = self.machines.get(&worker.role) else {
+                continue;
+            };
+
+            let transport = if scenario.is_udp() {
+                &machine.udp
+            } else {
+                &machine.tcp
+            };
+
+            let sysctls: BTreeMap<_, _> = machine.common.iter().chain(transport).collect();
+
+            machines.insert(
+                worker.role,
+                json!({
+                    "system": machine.system,
+                    "network": machine.network,
+                    "sysctls": sysctls,
+                    "worker": worker.binary,
+                    "parameters": worker.params,
+                }),
+            );
+        }
+
+        json!({
+            "suite_unix_ms": self.timestamp_ms,
+            "build": self.build,
+            "machines": machines,
+            "socket_settings": socket_settings(plan, scenario),
+        })
+    }
+
+    pub fn html(&self) -> Value {
+        type Select = fn(&Snapshot) -> &Fields;
+
+        let mut groups = Vec::new();
+
+        let categories: [(&str, Select); 5] = [
+            ("Hardware and operating system", |m| &m.system),
+            ("Data-plane interfaces", |m| &m.network),
+            ("Kernel · common", |m| &m.common),
+            ("Kernel · TCP", |m| &m.tcp),
+            ("Kernel · UDP", |m| &m.udp),
+        ];
+
+        for (title, select) in categories {
+            let keys: BTreeSet<_> = self
+                .machines
+                .values()
+                .flat_map(|m| select(m).keys())
+                .collect();
+
+            if keys.is_empty() {
+                continue;
+            }
+
+            let mut rows = Vec::new();
+
+            for name in keys {
+                let values: Vec<_> = self
+                    .machines
+                    .values()
+                    .map(|m| select(m).get(name).map(String::as_str).unwrap_or("—"))
+                    .collect();
+
+                rows.push(json!({"name": name, "values": values}));
+            }
+
+            groups.push(json!({"title": title, "rows": rows}));
+        }
+
+        let roles: Vec<_> = self.machines.keys().collect();
+
+        json!({
+            "timestamp": self.timestamp_ms,
+            "build": fields(&self.build),
+            "roles": roles,
+            "groups": groups,
+        })
+    }
+}
+
+pub fn fields(map: &Fields) -> Vec<Value> {
+    map.iter()
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect()
+}
+
+pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
+    let mut settings = Fields::new();
+
+    settings.insert(
+        "Socket buffers".into(),
+        "No explicit SO_RCVBUF or SO_SNDBUF override by the benchmark".into(),
+    );
+
+    if scenario.is_udp() {
+        let is_echo = matches!(scenario, Scenario::UdpEcho(_));
+
+        let mode = if is_echo {
+            "unconnected, one receive/send loop"
+        } else {
+            "connected, single flow"
+        };
+
+        settings.insert(
+            "server".into(),
+            format!("UDP, {mode}, no application retries"),
+        );
+
+        let read = if is_echo {
+            format!(
+                "SO_RCVTIMEO up to {} ms per request",
+                plan.driver.params["timeout_ms"]
+            )
+        } else {
+            "no receive timeout, orchestrator-controlled drain".into()
+        };
+
+        settings.insert(
+            "loadgen".into(),
+            format!("Connected UDP, SO_SNDTIMEO {SOCKET_TIMEOUT_SECS} s, {read}"),
+        );
+
+        return settings;
+    }
+
+    let timeouts = format!("SO_RCVTIMEO and SO_SNDTIMEO {SOCKET_TIMEOUT_SECS} s");
+    let mut client = format!("TCP_NODELAY=1, connect timeout {SOCKET_TIMEOUT_SECS} s, {timeouts}");
+
+    if matches!(scenario, Scenario::Abrupt(_)) {
+        client.push_str(", SO_LINGER enabled with zero timeout before close (RST)");
+    } else if plan.half_close.is_some() {
+        client.push_str(", shutdown(SHUT_WR) before reading response");
+    }
+
+    if plan.profile.is_some() {
+        settings.insert("upstream".into(), format!("TCP_NODELAY=1, {timeouts}"));
+    }
+
+    settings.insert("loadgen".into(), client);
+
+    settings.insert(
+        "server".into(),
+        format!("TCP_NODELAY=1 on each stream, {TCP_BUFFER_BYTES} B application buffer per pump, no application I/O timeout"),
+    );
+
+    settings.insert(
+        "Listener".into(),
+        format!("Arctic requests backlog {ARCTIC_BACKLOG} and SO_REUSEADDR + SO_REUSEPORT. Others use runtime defaults"),
+    );
+
+    settings
+}

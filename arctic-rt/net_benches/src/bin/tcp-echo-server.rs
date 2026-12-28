@@ -17,7 +17,10 @@ use arctic_rt::io::traits::{Device, SocketDevice};
 use arctic_rt::op::Op;
 use monoio::io::{AsyncReadRent, AsyncWriteRent, Splitable};
 use net_benches::traffic::PendingRequest;
-use net_benches::{HalfClose, Runtime, TcpServer, parameters};
+use net_benches::{
+    ARCTIC_BACKLOG, HalfClose, Runtime, TCP_BUFFER_BYTES as BUFFER_SIZE, TcpServer, parameters,
+    sockets,
+};
 use serde_json::{Value, json};
 use smol::LocalExecutor;
 use smol::future::try_zip;
@@ -26,7 +29,6 @@ use tokio::task::LocalSet;
 
 use crate::profile::Profile;
 
-const BUFFER_SIZE: usize = 16 * 1024;
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 static IS_ABRUPT: AtomicBool = AtomicBool::new(false);
 static RESETS: AtomicU64 = AtomicU64::new(0);
@@ -77,7 +79,7 @@ fn idle_metrics(input: &mut impl Read) -> Result<Value> {
     }))
 }
 
-fn control() -> Result<()> {
+fn control(socket: Value) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut command = [0];
     let mut report = json!({});
@@ -103,15 +105,18 @@ fn control() -> Result<()> {
         report["resets"] = json!(RESETS.load(Ordering::Relaxed));
     }
 
+    report["socket"] = socket;
     report["accepted"] = json!(accepted);
     writeln!(io::stdout(), "{report}")?;
     Ok(())
 }
 
 fn ready() -> io::Result<()> {
+    let socket = sockets::bound(libc::IPPROTO_TCP);
+
     // SSH disconnects stop the server even if the orchestrator crashes.
-    Builder::new().spawn(|| {
-        if let Err(error) = control() {
+    Builder::new().spawn(move || {
+        if let Err(error) = control(socket) {
             eprintln!("server control failed: {error:#}");
             process::exit(1);
         }
@@ -179,7 +184,7 @@ fn main() -> Result<()> {
 
     match server.runtime {
         Runtime::Arctic => profile.arctic().build()?.block_on(async {
-            let listener = arctic_rt::io::TcpListener::bind(address, 1024).await?;
+            let listener = arctic_rt::io::TcpListener::bind(address, ARCTIC_BACKLOG).await?;
 
             serve(
                 async || Ok(listener.accept().await?.0),

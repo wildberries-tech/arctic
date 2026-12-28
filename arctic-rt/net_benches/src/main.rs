@@ -1,3 +1,4 @@
+mod environment;
 mod remote;
 mod report;
 mod scenario;
@@ -12,12 +13,13 @@ use std::{env, fs};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
+use crate::environment::{Environment, PROBE};
 use crate::remote::Session;
 use crate::report::{Measurement, Metrics};
 use crate::scenario::{Config, Plan, Scenario, Worker};
 
 fn build(plans: &[Plan<'_>]) -> Result<BTreeMap<String, PathBuf>> {
-    let mut binaries = BTreeSet::new();
+    let mut binaries = BTreeSet::from([PROBE]);
 
     for plan in plans {
         binaries.insert(plan.driver.binary);
@@ -129,6 +131,8 @@ fn main() -> Result<()> {
     let dir = root.join(timestamp.to_string());
     fs::create_dir_all(&dir)?;
 
+    let probe = paths.get(PROBE).context("missing bench-info artifact")?;
+    let environment = Environment::collect(&plans, &config, probe, timestamp);
     let mut measurements = Vec::with_capacity(plans.len());
     let mut failures = 0;
 
@@ -152,15 +156,18 @@ fn main() -> Result<()> {
             path.display()
         );
 
+        let scenario = &config.runs[plan.run];
+        let started = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+
         let mut report = json!({
-            "run": config.runs[plan.run],
+            "context": environment.measurement(plan, scenario),
+            "started_unix_ms": started,
+            "run": scenario,
             "run_number": plan.run + 1,
             "runtime": plan.runtime,
             "proxy_profile": plan.profile,
             "driver_parameters": plan.driver.params,
         });
-
-        let scenario = &config.runs[plan.run];
 
         let result = execute(plan, scenario, &paths)
             .and_then(|reports| {
@@ -190,10 +197,16 @@ fn main() -> Result<()> {
         let text = serde_json::to_string_pretty(&report)?;
         fs::write(path, &text)?;
         println!("{text}");
-        measurements.push(Measurement { file, result });
+        let samples = report::socket_samples(&report["reports"]);
+
+        measurements.push(Measurement {
+            file,
+            result,
+            samples,
+        });
     }
 
-    report::write(&dir, &config, &plans, &measurements)?;
+    report::write(&dir, &config, &plans, &measurements, &environment)?;
     ensure!(failures == 0, "{failures} measurements failed");
     Ok(())
 }

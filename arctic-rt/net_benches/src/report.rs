@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tinytemplate::TinyTemplate;
 
+use crate::environment::{Environment, fields, socket_settings};
 use crate::scenario::{Config, Plan, Scenario};
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -320,6 +321,38 @@ impl Metrics {
 pub struct Measurement {
     pub file: String,
     pub result: Result<Metrics, String>,
+    pub samples: Vec<Value>,
+}
+
+pub fn socket_samples(reports: &Value) -> Vec<Value> {
+    let mut samples = Vec::new();
+
+    for worker in reports.as_array().into_iter().flatten() {
+        let Some(socket) = worker["metrics"]["socket"].as_object() else {
+            continue;
+        };
+
+        let options = socket
+            .iter()
+            .filter(|(name, _)| *name != "sample")
+            .map(|(name, value)| {
+                let text = match value {
+                    Value::String(s) => s.clone(),
+                    Value::Null => "unavailable".to_owned(),
+                    _ => value.to_string(),
+                };
+
+                format!("{name}={text}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        samples.push(json!({
+            "role": worker["role"], "kind": socket.get("sample"), "options": options,
+        }));
+    }
+
+    samples
 }
 
 fn color(runtime: Runtime) -> RGBColor {
@@ -389,8 +422,9 @@ pub fn write(
     config: &Config,
     plans: &[Plan<'_>],
     results: &[Measurement],
+    environment: &Environment,
 ) -> Result<()> {
-    let page = render(config, plans, results)?;
+    let page = render(config, plans, results, environment)?;
     let path = dir.join("index.html");
     fs::write(&path, page)?;
     eprintln!("HTML report: {}", path.display());
@@ -407,7 +441,12 @@ fn size_label(bytes: usize) -> String {
     }
 }
 
-fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Result<String> {
+fn render(
+    config: &Config,
+    plans: &[Plan<'_>],
+    results: &[Measurement],
+    environment: &Environment,
+) -> Result<String> {
     let rows: Vec<_> = plans.iter().zip(results).collect();
 
     let groups = rows.chunk_by(|(a, _), (b, _)| {
@@ -533,6 +572,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
             data.push(json!({
                 "runtime": plan.runtime,
+                "samples": row.samples,
                 "file": row.file,
                 "values": values,
                 "error": row.result.as_ref().err(),
@@ -559,13 +599,19 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             "name": name, "churn": is_churn || plan.half_close.is_some(),
             "idle_ms": plan.idle_ms, "abrupt": is_abrupt, "udp": is_udp, "flow": flow, "bursts": bursts,
             "cycles": plan.driver.params["cycles_per_client"], "half_close": plan.half_close.is_some(),
+            "settings": fields(&socket_settings(plan, scenario)),
+            "protocol": if scenario.is_udp() { "UDP" } else { "TCP" },
             "plots": plots, "rows": data, "titles": titles,
         }));
     }
 
     let mut template = TinyTemplate::new();
     template.add_template("index", include_str!("index.html.tt"))?;
-    let context = json!({"sections": sections, "css": include_str!("style.css")});
+
+    let context = json!({
+        "environment": environment.html(), "sections": sections, "css": include_str!("style.css"),
+    });
+
     Ok(template.render("index", &context)?)
 }
 
@@ -635,10 +681,12 @@ mod tests {
         let results = [
             Measurement {
                 file: "001.json".into(),
+                samples: Vec::new(),
                 result: Err("<failed>".into()),
             },
             Measurement {
                 file: "002.json".into(),
+                samples: Vec::new(),
                 result: Ok(Metrics::Exchange {
                     requests_per_s: 1234.,
                     payload_bytes_per_s_each_way: 1048576.,
@@ -648,7 +696,7 @@ mod tests {
             },
         ];
 
-        let page = render(&config, &plans, &results)?;
+        let page = render(&config, &plans, &results, &Environment::default())?;
         assert_eq!(page.matches("<section>").count(), 2);
         assert!(page.contains("&lt;failed&gt;"));
         assert!(page.contains("1234.00"));

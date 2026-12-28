@@ -10,9 +10,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{HalfClose, ProxyProfile, Traffic, parameters};
+use crate::{HalfClose, ProxyProfile, SOCKET_TIMEOUT_SECS, Traffic, parameters};
 
-pub const TIMEOUT: Duration = Duration::from_secs(10);
+pub const TIMEOUT: Duration = Duration::from_secs(SOCKET_TIMEOUT_SECS);
 
 pub fn run_loadgen<T: DeserializeOwned>(run: impl FnOnce(T) -> Result<Value>) -> Result<()> {
     // Stop generating traffic if the orchestrator disconnects.

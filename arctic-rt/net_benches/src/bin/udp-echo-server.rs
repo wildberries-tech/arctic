@@ -9,7 +9,7 @@ use std::thread::Builder;
 use anyhow::{Result, anyhow, ensure};
 use arctic_rt::io::msg::MsgHdr;
 use compio::BufResult;
-use net_benches::{Runtime, UdpServer, parameters};
+use net_benches::{Runtime, UdpServer, parameters, sockets};
 use serde_json::json;
 use smol::LocalExecutor;
 
@@ -22,9 +22,11 @@ async fn serve<B>(
     size: usize,
     echo: impl AsyncFn(B) -> Result<(usize, B)>,
 ) -> Result<()> {
-    Builder::new().spawn(|| {
+    let socket = sockets::bound(libc::IPPROTO_UDP);
+
+    Builder::new().spawn(move || {
         let _ = io::stdin().read(&mut [0]);
-        let report = json!({"echoed": ECHOED.load(Ordering::Relaxed)});
+        let report = json!({"echoed": ECHOED.load(Ordering::Relaxed), "socket": socket});
         let _ = writeln!(io::stdout(), "{report}");
         process::exit(0);
     })?;

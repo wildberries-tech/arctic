@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use net_benches::traffic::{TIMEOUT, configure};
-use net_benches::{IdleLoad, parameters};
+use net_benches::{IdleLoad, parameters, sockets};
 use serde_json::json;
 
 fn probe(stream: &mut TcpStream, tag: u64) -> Result<Duration> {
@@ -34,6 +34,11 @@ fn main() -> Result<()> {
         sockets.push(stream);
     }
 
+    let socket = sockets::client(
+        sockets.first().context("missing idle socket")?,
+        libc::IPPROTO_TCP,
+    );
+
     writeln!(io::stdout(), "READY")?;
     io::stdout().flush()?;
     let mut command = [0];
@@ -54,6 +59,7 @@ fn main() -> Result<()> {
     let p99 = latencies.get(rank - 1).context("missing wake latency")?;
 
     let report = json!({
+        "socket": socket,
         "verified_connections": latencies.len(),
         "mean_wake_us": total.as_secs_f64() * 1e6 / latencies.len() as f64,
         "p99_wake_us": p99.as_secs_f64() * 1e6,
