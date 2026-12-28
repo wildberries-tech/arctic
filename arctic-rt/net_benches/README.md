@@ -35,10 +35,10 @@ only when the proxy scenario is enabled. The section name assigns the role.
   and the load generator connects to it directly. Allow the configured TCP port between machines.
   Use a private test network: the echo service does not authenticate clients.
 - Configure workloads independently in `[scenarios.tcp_echo]`, `[scenarios.tcp_streaming]`,
-  `[scenarios.tcp_proxy]` and `[scenarios.tcp_connection_churn]`.
+  `[scenarios.tcp_proxy]`, `[scenarios.tcp_connection_churn]` and `[scenarios.tcp_half_close]`.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
-  At least one scenario must be enabled. The example runs echo, streaming, proxy and connection
-  churn in that order, producing 84 measurements in one report. The runner validates the
+  At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
+  churn and half-close in that order, producing 112 measurements in one report. The runner validates the
   configuration before building.
 - Remote hosts need a POSIX-compatible login shell, standard Linux utilities
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
@@ -92,7 +92,8 @@ on a private network. The remote services do not authenticate peers.
 The runner starts the upstream first, then the proxy, then the load generator. Only the proxy
 runtime varies. All seven runtimes use the same matched settings as TCP echo. The proxy forwards
 both directions concurrently with one reusable 16 KiB buffer per direction and propagates TCP
-half-closes. Each connection waits for a byte from the upstream before timing begins.
+half-closes. Except for `half_close`, each connection waits for a byte from the upstream before
+timing begins. The `half_close` profile sends no upstream data until EOF.
 
 | `profiles` entry | Application payload | Workload |
 | --- | ---: | --- |
@@ -101,10 +102,12 @@ half-closes. Each connection waits for a byte from the upstream before timing be
 | `full_duplex` | 16 KiB | Independent simultaneous streams in both directions |
 | `slow_client` | 16 KiB | Upstream sends continuously, client pauses before each read |
 | `slow_upstream` | 16 KiB | Client sends continuously, upstream pauses before each read |
+| `half_close` | 4 KiB → 64 KiB | Upstream waits for EOF through the proxy, then sends the response |
 
 These are application message sizes, not TCP segment sizes. Omitting `profiles` and `runtimes`
-selects all 35 combinations. `requests_per_connection` counts round trips for the first two
-profiles and chunks per active direction for the others. `slow_read_us` defaults to 1000 µs
+selects all 42 combinations. `requests_per_connection` counts round trips for the first two
+profiles and chunks per active direction for streaming. The `half_close` profile uses
+`half_close_cycles_per_client` (default 32) fresh connections per client instead. `slow_read_us` defaults to 1000 µs
 per chunk. Use enough chunks to exceed socket buffering when testing backpressure. The example
 transfers 16 MiB per active stream. Socket I/O at the endpoints has a 10-second inactivity timeout.
 
@@ -132,9 +135,30 @@ initiates close, so its ephemeral ports can remain in `TIME_WAIT` across measure
 exhaust the available ports, reduce `cycles_per_client` or wait before repeating the suite.
 Connection errors fail the measurement rather than being retried or counted as successes.
 
+## TCP half-close
+
+`[scenarios.tcp_half_close]` uses the load generator and server only. Each of `connections`
+parallel clients opens a fresh connection for each of `cycles_per_client` cycles. It writes
+`request_bytes`, shuts down its write half and keeps reading. The server verifies the request
+and waits for EOF even after it has received the exact byte count. It then sends the response
+in bounded chunks and shuts down its write half. The response byte is the complement of the
+request byte so an ordinary echo cannot pass validation. The client checks the full response
+and requires EOF with no trailing data.
+
+`response_bytes` accepts one size or a list. Both request and response sizes must be between
+1 byte and 1 MiB. The example tests a 4 KiB request with 4 KiB, 64 KiB and 1 MiB responses.
+For the three-machine version, select `half_close` in the proxy profiles. The upstream performs
+the same EOF check and the proxy must keep the reverse direction open after forwarding FIN.
+
+Both modes report completed connections/s, response MiB/s, mean time to the first byte after
+`shutdown(Write)` returns and mean cycle time including connect, transfer, validation and close.
+The JSON records errors and incomplete responses (early EOF). Each client stops on its first
+failure. Failed measurements are flagged rather than ranked. Keep the combined connection count
+for churn and half-close within the load generator's ephemeral port budget.
+
 ## Local checks
 
-Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming, 35 proxy and
-7 connection churn measurements.
+Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming, 42 proxy,
+7 connection churn and 21 half-close measurements.
 The integration test substitutes native binaries and local pipes for the cross-build and SSH
 transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.

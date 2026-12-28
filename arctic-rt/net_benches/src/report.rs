@@ -19,6 +19,15 @@ pub enum Metrics {
         mean_rtt_us: f64,
         max_rtt_us: f64,
     },
+    HalfClose {
+        completed_connections: u64,
+        errors: u64,
+        incomplete_responses: u64,
+        connections_per_s: f64,
+        response_bytes_per_s: f64,
+        mean_ttfb_us: f64,
+        mean_cycle_us: f64,
+    },
     Churn {
         completed_connections: u64,
         connections_per_s: f64,
@@ -44,21 +53,45 @@ impl Metrics {
 
         let metrics = Self::deserialize(&driver["metrics"])?;
 
+        if let Self::HalfClose {
+            errors,
+            incomplete_responses,
+            ..
+        } = metrics
+        {
+            anyhow::ensure!(
+                errors == 0 && incomplete_responses == 0,
+                "{errors} half-close errors, {incomplete_responses} incomplete responses"
+            );
+        }
+
         if let Self::Churn {
+            completed_connections,
+            ..
+        }
+        | Self::HalfClose {
             completed_connections,
             ..
         } = metrics
         {
-            let accepted = rows
-                .iter()
-                .find(|r| r["role"] == "server")
-                .and_then(|server| server["metrics"]["accepted"].as_u64())
-                .context("missing server connection count")?;
-
+            let services = rows.iter().filter(|r| r["role"] != "loadgen");
             anyhow::ensure!(
-                accepted == completed_connections,
-                "server accepted {accepted} connections but loadgen completed {completed_connections}"
+                rows.iter().any(|r| r["role"] == "server"),
+                "missing server report"
             );
+
+            for service in services {
+                let role = &service["role"];
+
+                let accepted = service["metrics"]["accepted"]
+                    .as_u64()
+                    .context("missing connection count")?;
+
+                anyhow::ensure!(
+                    accepted == completed_connections,
+                    "{role} accepted {accepted} connections but loadgen completed {completed_connections}"
+                );
+            }
         }
 
         Ok(metrics)
@@ -78,6 +111,18 @@ impl Metrics {
                 payload_bytes_per_s_each_way / MIB,
                 mean_rtt_us,
                 max_rtt_us,
+            ],
+            Self::HalfClose {
+                connections_per_s,
+                response_bytes_per_s,
+                mean_ttfb_us,
+                mean_cycle_us,
+                ..
+            } => [
+                connections_per_s,
+                response_bytes_per_s / MIB,
+                mean_ttfb_us,
+                mean_cycle_us,
             ],
             Self::Churn {
                 connections_per_s,
@@ -178,11 +223,24 @@ pub fn write(
     Ok(())
 }
 
+fn size_label(bytes: usize) -> String {
+    if bytes == 0 {
+        "No payload".to_owned()
+    } else if bytes.is_multiple_of(1024) {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Result<String> {
     let rows: Vec<_> = plans.iter().zip(results).collect();
 
     let groups = rows.chunk_by(|(a, _), (b, _)| {
-        a.run == b.run && a.profile == b.profile && a.payload_bytes == b.payload_bytes
+        a.run == b.run
+            && a.profile == b.profile
+            && a.payload_bytes == b.payload_bytes
+            && a.half_close == b.half_close
     });
 
     let mut sections = Vec::new();
@@ -203,6 +261,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             Scenario::Streaming(_) => "TCP streaming",
             Scenario::Proxy(_) => "TCP proxy",
             Scenario::ConnectionChurn(_) => "TCP connection churn",
+            Scenario::HalfClose(_) => "TCP half-close",
         };
 
         let is_churn = matches!(scenario, Scenario::ConnectionChurn(_));
@@ -216,7 +275,14 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             Some(ProxyProfile::SlowClient | ProxyProfile::SlowUpstream)
         );
 
-        let titles = if is_churn {
+        let titles = if plan.half_close.is_some() {
+            [
+                "Connections/s ↑",
+                "Response MiB/s ↑",
+                "Mean TTFB (µs) ↓",
+                "Mean cycle (µs) ↓",
+            ]
+        } else if is_churn {
             [
                 "Connections/s ↑",
                 "Mean connect (µs) ↓",
@@ -258,18 +324,20 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
         let bytes = plan.payload_bytes;
 
-        let size = if bytes == 0 {
-            "No payload".to_owned()
-        } else if bytes.is_multiple_of(1024) {
-            format!("{} KiB", bytes / 1024)
-        } else {
-            format!("{bytes} B")
+        let size = match plan.half_close {
+            Some(spec) => format!(
+                "{} request → {} response",
+                size_label(bytes),
+                size_label(spec.response_bytes)
+            ),
+            None => size_label(bytes),
         };
 
         sections.push(json!({
             "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
-            "name": name, "churn": is_churn,
+            "name": name, "churn": is_churn || plan.half_close.is_some(),
+            "cycles": plan.driver.params["cycles_per_client"], "half_close": plan.half_close.is_some(),
             "plots": plots, "rows": data, "titles": titles,
         }));
     }
@@ -296,6 +364,7 @@ mod tests {
 
         input["scenarios"]["tcp_streaming"]["enabled"] = false.into();
         input["scenarios"]["tcp_connection_churn"]["enabled"] = false.into();
+        input["scenarios"]["tcp_half_close"]["enabled"] = false.into();
         input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
         input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
         let config: Config = input.try_into()?;

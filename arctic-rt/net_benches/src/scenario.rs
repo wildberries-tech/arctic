@@ -2,7 +2,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use net_benches::{ChurnLoad, EchoLoad, ProxyProfile, Runtime, TcpServer, Traffic, Upstream};
+use net_benches::{
+    ChurnLoad, EchoLoad, HalfClose, ProxyProfile, Runtime, TcpServer, Traffic, Upstream,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
@@ -127,6 +129,27 @@ pub struct TcpProxy {
     profiles: Vec<ProxyProfile>,
     #[serde(default = "slow_read_us")]
     slow_read_us: u64,
+    #[serde(default = "half_close_cycles")]
+    half_close_cycles_per_client: u32,
+}
+
+fn half_close_cycles() -> u32 {
+    32
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpHalfClose {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    connections: usize,
+    cycles_per_client: u32,
+    request_bytes: usize,
+    #[serde(deserialize_with = "sizes")]
+    response_bytes: Vec<usize>,
+    #[serde(default = "runtimes")]
+    runtimes: Vec<Runtime>,
 }
 
 fn churn_payload() -> usize {
@@ -158,6 +181,8 @@ pub enum Scenario {
     Proxy(TcpProxy),
     #[serde(rename = "tcp_connection_churn")]
     ConnectionChurn(TcpConnectionChurn),
+    #[serde(rename = "tcp_half_close")]
+    HalfClose(TcpHalfClose),
 }
 
 fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Error> {
@@ -168,6 +193,7 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         tcp_streaming: Option<TcpEcho>,
         tcp_proxy: Option<TcpProxy>,
         tcp_connection_churn: Option<TcpConnectionChurn>,
+        tcp_half_close: Option<TcpHalfClose>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -189,6 +215,10 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         runs.push(Scenario::ConnectionChurn(churn));
     }
 
+    if let Some(spec) = sections.tcp_half_close.filter(|s| s.enabled) {
+        runs.push(Scenario::HalfClose(spec));
+    }
+
     Ok(runs)
 }
 
@@ -206,6 +236,7 @@ pub struct Plan<'a> {
     pub runtime: Runtime,
     pub payload_bytes: usize,
     pub profile: Option<ProxyProfile>,
+    pub half_close: Option<HalfClose>,
     pub services: Vec<Worker<'a>>,
     pub driver: Worker<'a>,
 }
@@ -254,6 +285,7 @@ impl Config {
                 s.requests_per_connection,
                 &s.runtimes,
             ),
+            Scenario::HalfClose(s) => (s.port, s.connections, s.cycles_per_client, &s.runtimes),
             Scenario::ConnectionChurn(s) => {
                 (s.port, s.connections, s.cycles_per_client, &s.runtimes)
             }
@@ -267,13 +299,18 @@ impl Config {
             "connections must be 1..=1024"
         );
 
-        if matches!(scenario, Scenario::ConnectionChurn(_)) {
+        if matches!(
+            scenario,
+            Scenario::ConnectionChurn(_) | Scenario::HalfClose(_)
+        ) {
             ensure!(iterations > 0, "cycles_per_client must be positive");
         } else {
             ensure!(iterations > 0, "requests_per_connection must be positive");
         }
 
-        let mut add = |size, backend: Option<(&'a Machine, Upstream)>| {
+        let mut add = |size,
+                       backend: Option<(&'a Machine, Upstream)>,
+                       half_close: Option<HalfClose>| {
             for &runtime in runtimes {
                 let mut services = Vec::new();
                 let mut upstream = None;
@@ -298,37 +335,46 @@ impl Config {
                     params: json!(TcpServer {
                         address,
                         runtime,
-                        upstream
+                        upstream,
+                        half_close: half_close.filter(|_| upstream.is_none()),
                     }),
                 });
 
-                let (binary, params) = if let Scenario::ConnectionChurn(churn) = scenario {
-                    let load = ChurnLoad {
-                        address,
-                        connections,
-                        payload_bytes: size,
-                        cycles_per_client: churn.cycles_per_client,
-                    };
+                let (binary, params) =
+                    if half_close.is_some() || matches!(scenario, Scenario::ConnectionChurn(_)) {
+                        let cycles_per_client = match scenario {
+                            Scenario::Proxy(proxy) => proxy.half_close_cycles_per_client,
+                            _ => iterations,
+                        };
 
-                    ("tcp-churn-loadgen", json!(load))
-                } else {
-                    let load = EchoLoad {
-                        address,
-                        connections,
-                        payload_bytes: size,
-                        requests_per_connection: iterations,
-                        streaming_echo: matches!(scenario, Scenario::Streaming(_)),
-                        traffic,
-                    };
+                        let load = ChurnLoad {
+                            address,
+                            connections,
+                            payload_bytes: size,
+                            cycles_per_client,
+                            response_bytes: half_close.map(|spec| spec.response_bytes),
+                        };
 
-                    ("tcp-echo-loadgen", json!(load))
-                };
+                        ("tcp-churn-loadgen", json!(load))
+                    } else {
+                        let load = EchoLoad {
+                            address,
+                            connections,
+                            payload_bytes: size,
+                            requests_per_connection: iterations,
+                            streaming_echo: matches!(scenario, Scenario::Streaming(_)),
+                            traffic,
+                        };
+
+                        ("tcp-echo-loadgen", json!(load))
+                    };
 
                 plans.push(Plan {
                     run,
                     runtime,
                     payload_bytes: size,
                     profile: traffic.map(|t| t.profile),
+                    half_close,
                     services,
                     driver: Worker {
                         role: Role::Loadgen,
@@ -349,7 +395,7 @@ impl Config {
                         (1..=1048576).contains(&size),
                         "payload_bytes must be 1..=1048576"
                     );
-                    add(size, None);
+                    add(size, None, None);
                 }
             }
             Scenario::ConnectionChurn(churn) => {
@@ -357,7 +403,29 @@ impl Config {
                     churn.payload_bytes <= 1048576,
                     "payload_bytes must be 0..=1048576"
                 );
-                add(churn.payload_bytes, None);
+                add(churn.payload_bytes, None, None);
+            }
+            Scenario::HalfClose(config) => {
+                validate_list(&config.response_bytes, "response size")?;
+
+                ensure!(
+                    (1..=1048576).contains(&config.request_bytes),
+                    "request_bytes must be 1..=1048576"
+                );
+
+                for &response_bytes in &config.response_bytes {
+                    ensure!(
+                        (1..=1048576).contains(&response_bytes),
+                        "response_bytes must be 1..=1048576"
+                    );
+
+                    let spec = HalfClose {
+                        request_bytes: config.request_bytes,
+                        response_bytes,
+                    };
+
+                    add(spec.request_bytes, None, Some(spec));
+                }
             }
             Scenario::Proxy(proxy) => {
                 let machine = self
@@ -378,17 +446,31 @@ impl Config {
                 );
 
                 for &profile in &proxy.profiles {
+                    let half_close =
+                        (profile == ProxyProfile::HalfClose).then_some(HalfClose::PROXY);
+
+                    let chunks = if half_close.is_some() {
+                        ensure!(
+                            proxy.half_close_cycles_per_client > 0,
+                            "half_close_cycles_per_client must be positive"
+                        );
+                        proxy.half_close_cycles_per_client
+                    } else {
+                        iterations
+                    };
+
                     let traffic = Traffic {
                         profile,
                         slow_read_us: proxy.slow_read_us,
-                        chunks: iterations,
+                        chunks,
                     };
 
                     let params = Upstream {
                         address: endpoint,
                         traffic,
                     };
-                    add(profile.payload_bytes(), Some((machine, params)));
+
+                    add(profile.payload_bytes(), Some((machine, params)), half_close);
                 }
             }
         }
@@ -414,6 +496,7 @@ mod tests {
         input["scenarios"]["tcp_proxy"]["enabled"] = false.into();
         input["scenarios"][disabled]["enabled"] = false.into();
         input["scenarios"]["tcp_connection_churn"]["enabled"] = false.into();
+        input["scenarios"]["tcp_half_close"]["enabled"] = false.into();
         let mut config: Config = input.try_into().expect("valid echo config");
         config.machines.upstream = None;
 
@@ -435,10 +518,10 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 84);
+        assert_eq!(plans.len(), 112);
         let echo = &plans[0];
 
-        for plan in &plans[42..77] {
+        for plan in &plans[42..84] {
             let backend = &plan.services[0];
             let proxy = &plan.services[1];
             assert_eq!(backend.role, Role::Upstream);
@@ -450,6 +533,8 @@ mod tests {
     }
 
     #[test_case("cycles_per_client = 256", "cycles_per_client = 0"; "empty churn")]
+    #[test_case("request_bytes = 4096", "request_bytes = 0"; "empty half-close request")]
+    #[test_case("[4096, 65536, 1048576]", "[4096, 4096]"; "duplicate half-close response")]
     #[test_case("enabled = true", "enabled = false"; "all disabled")]
     #[test_case("[4096, 8192, 16384]", "0"; "empty payload")]
     #[test_case("4096", "8192"; "duplicate size")]

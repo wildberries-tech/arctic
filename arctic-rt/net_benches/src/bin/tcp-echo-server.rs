@@ -14,7 +14,8 @@ use arctic_rt::io::SharedFd;
 use arctic_rt::io::traits::{Device, SocketDevice};
 use arctic_rt::op::Op;
 use monoio::io::{AsyncReadRent, AsyncWriteRent, Splitable};
-use net_benches::{Runtime, TcpServer, parameters};
+use net_benches::traffic::PendingRequest;
+use net_benches::{HalfClose, Runtime, TcpServer, parameters};
 use serde_json::json;
 use smol::LocalExecutor;
 use smol::future::try_zip;
@@ -62,33 +63,30 @@ async fn serve<S>(
 // Each pump owns one bounded buffer. EOF closes only the destination's write half.
 async fn route<S, R, W>(
     client: S,
-    upstream: Option<SocketAddr>,
+    server: TcpServer,
     connect: impl AsyncFnOnce(SocketAddr) -> Result<S>,
     split: impl AsyncFn(S) -> Result<(R, W)>,
-    pump: impl AsyncFn(R, W) -> Result<()>,
+    pump: impl AsyncFn(R, W, Option<HalfClose>) -> Result<()>,
 ) -> Result<()> {
     let (client_rx, client_tx) = split(client).await?;
 
-    let Some(address) = upstream else {
-        return pump(client_rx, client_tx).await;
+    let Some(address) = server.upstream else {
+        return pump(client_rx, client_tx, server.half_close).await;
     };
 
     let (backend_rx, backend_tx) = split(connect(address).await?).await?;
-    let upload = pump(client_rx, backend_tx);
-    let download = pump(backend_rx, client_tx);
+    let upload = pump(client_rx, backend_tx, None);
+    let download = pump(backend_rx, client_tx, None);
     try_zip(upload, download).await?;
     Ok(())
 }
 
 fn main() -> Result<()> {
-    let TcpServer {
-        address,
-        runtime,
-        upstream,
-    } = parameters()?;
+    let server: TcpServer = parameters()?;
+    let address = server.address;
     let profile = Profile::Matched;
 
-    match runtime {
+    match server.runtime {
         Runtime::Arctic => profile.arctic().build()?.block_on(async {
             let listener = arctic_rt::io::TcpListener::bind(address, 1024).await?;
 
@@ -97,7 +95,7 @@ fn main() -> Result<()> {
                 |stream| {
                     let task = route(
                         stream,
-                        upstream,
+                        server,
                         async |addr| Ok(arctic_rt::io::TcpStream::connect(addr).await?),
                         async |stream| {
                             stream
@@ -126,7 +124,7 @@ fn main() -> Result<()> {
                     |stream| {
                         let task = route(
                             stream,
-                            upstream,
+                            server,
                             async |addr| Ok(tokio::net::TcpStream::connect(addr).await?),
                             async |stream| {
                                 stream.set_nodelay(true)?;
@@ -150,7 +148,7 @@ fn main() -> Result<()> {
                 |stream| {
                     let task = route(
                         stream,
-                        upstream,
+                        server,
                         async |addr| Ok(tokio_uring::net::TcpStream::connect(addr).await?),
                         async |stream| {
                             stream.set_nodelay(true)?;
@@ -174,7 +172,7 @@ fn main() -> Result<()> {
                 |stream| {
                     let task = route(
                         stream,
-                        upstream,
+                        server,
                         async |addr| Ok(monoio::net::TcpStream::connect_addr(addr).await?),
                         async |stream| {
                             stream.set_nodelay(true)?;
@@ -201,7 +199,7 @@ fn main() -> Result<()> {
                     |stream| {
                         let task = route(
                             stream,
-                            upstream,
+                            server,
                             async |addr| {
                                 glommio::net::TcpStream::connect(addr)
                                     .await
@@ -229,7 +227,7 @@ fn main() -> Result<()> {
                 |stream| {
                     let task = route(
                         stream,
-                        upstream,
+                        server,
                         async |addr| Ok(compio::net::TcpStream::connect(addr).await?),
                         async |stream| {
                             stream.set_nodelay(true)?;
@@ -255,7 +253,7 @@ fn main() -> Result<()> {
                     |stream| {
                         let task = route(
                             stream,
-                            upstream,
+                            server,
                             async |addr| Ok(smol::net::TcpStream::connect(addr).await?),
                             async |stream| {
                                 stream.set_nodelay(true)?;
@@ -274,143 +272,246 @@ fn main() -> Result<()> {
     }
 }
 
+async fn transfer(
+    half_close: Option<HalfClose>,
+    mut read: impl AsyncFnMut(Vec<u8>) -> Result<(usize, Vec<u8>)>,
+    mut write: impl AsyncFnMut(Vec<u8>, usize) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let mut buffer = vec![0; BUFFER_SIZE];
+    let mut pending = half_close.map(PendingRequest::new);
+
+    loop {
+        let (received, returned) = read(buffer).await?;
+        buffer = returned;
+
+        if received == 0 {
+            break;
+        }
+
+        if let Some(request) = &mut pending {
+            request.consume(&buffer[..received])?;
+        } else {
+            buffer = write(buffer, received).await?;
+        }
+    }
+
+    // Receiving the expected byte count is not enough. Only EOF permits a response.
+    if let (Some(spec), Some(request)) = (half_close, pending) {
+        let tag = request.finish()?;
+        buffer.clear();
+        buffer.resize(BUFFER_SIZE, tag);
+        let mut remaining = spec.response_bytes;
+
+        while remaining > 0 {
+            let n = remaining.min(BUFFER_SIZE);
+            buffer = write(buffer, n).await?;
+            remaining -= n;
+        }
+    }
+
+    Ok(())
+}
+
 async fn futures_pump(
     mut stream: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
+    half_close: Option<HalfClose>,
 ) -> Result<()> {
-    let mut buffer = vec![0; BUFFER_SIZE];
+    transfer(
+        half_close,
+        async |mut buffer| {
+            let count = stream.read(&mut buffer).await?;
+            Ok((count, buffer))
+        },
+        async |buffer, n| {
+            writer.write_all(&buffer[..n]).await?;
+            Ok(buffer)
+        },
+    )
+    .await?;
 
-    loop {
-        let received = stream.read(&mut buffer).await?;
-
-        if received == 0 {
-            writer.close().await?;
-            return Ok(());
-        }
-
-        writer.write_all(&buffer[..received]).await?;
-    }
+    writer.close().await?;
+    Ok(())
 }
 
 async fn tokio_pump(
     mut stream: tokio::net::tcp::OwnedReadHalf,
     mut writer: tokio::net::tcp::OwnedWriteHalf,
+    half_close: Option<HalfClose>,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut buffer = vec![0; BUFFER_SIZE];
+    transfer(
+        half_close,
+        async |mut buffer| {
+            let count = stream.read(&mut buffer).await?;
+            Ok((count, buffer))
+        },
+        async |buffer, n| {
+            writer.write_all(&buffer[..n]).await?;
+            Ok(buffer)
+        },
+    )
+    .await?;
 
-    loop {
-        let received = stream.read(&mut buffer).await?;
-
-        if received == 0 {
-            writer.shutdown().await?;
-            return Ok(());
-        }
-
-        writer.write_all(&buffer[..received]).await?;
-    }
+    writer.shutdown().await?;
+    Ok(())
 }
 
 async fn uring_pump(
     stream: Rc<tokio_uring::net::TcpStream>,
     writer: Rc<tokio_uring::net::TcpStream>,
+    half_close: Option<HalfClose>,
 ) -> Result<()> {
     use tokio_uring::buf::BoundedBuf;
 
-    let mut buffer = vec![0; BUFFER_SIZE];
+    transfer(
+        half_close,
+        async |buffer| {
+            let (result, returned) = stream.read(buffer).await;
+            Ok((result?, returned))
+        },
+        async |buffer, n| {
+            let (result, sent) = writer.write_all(buffer.slice(..n)).await;
+            result?;
+            Ok(sent.into_inner())
+        },
+    )
+    .await?;
 
-    loop {
-        let (result, returned) = stream.read(buffer).await;
-        let received = result?;
-
-        if received == 0 {
-            writer.shutdown(Shutdown::Write)?;
-            return Ok(());
-        }
-
-        let (result, sent) = writer.write_all(returned.slice(..received)).await;
-        result?;
-        buffer = sent.into_inner();
-    }
+    writer.shutdown(Shutdown::Write)?;
+    Ok(())
 }
 
 async fn monoio_pump(
     mut stream: impl AsyncReadRent,
     mut writer: impl AsyncWriteRent,
+    half_close: Option<HalfClose>,
 ) -> Result<()> {
     use monoio::buf::IoBuf;
     use monoio::io::AsyncWriteRentExt;
 
-    let mut buffer = vec![0; BUFFER_SIZE];
+    transfer(
+        half_close,
+        async |buffer| {
+            let (result, returned) = stream.read(buffer).await;
+            Ok((result?, returned))
+        },
+        async |buffer, n| {
+            let (result, sent) = writer.write_all(buffer.slice(..n)).await;
+            result?;
+            Ok(sent.into_inner())
+        },
+    )
+    .await?;
 
-    loop {
-        let (result, returned) = stream.read(buffer).await;
-        let received = result?;
-
-        if received == 0 {
-            writer.shutdown().await?;
-            return Ok(());
-        }
-
-        let (result, sent) = writer.write_all(returned.slice(..received)).await;
-        result?;
-        buffer = sent.into_inner();
-    }
+    writer.shutdown().await?;
+    Ok(())
 }
 
 async fn compio_pump(
     mut stream: compio::net::TcpStream,
     mut writer: compio::net::TcpStream,
+    half_close: Option<HalfClose>,
 ) -> Result<()> {
     use compio::BufResult;
     use compio::buf::{IntoInner, IoBuf};
     use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-    let mut buffer = Vec::with_capacity(BUFFER_SIZE);
+    transfer(
+        half_close,
+        async |mut buffer| {
+            buffer.clear();
+            let BufResult(result, returned) = stream.read(buffer).await;
+            Ok((result?, returned))
+        },
+        async |buffer, n| {
+            let BufResult(result, sent) = writer.write_all(buffer.slice(..n)).await;
+            result?;
+            Ok(sent.into_inner())
+        },
+    )
+    .await?;
 
-    loop {
-        buffer.clear();
-        let BufResult(result, returned) = stream.read(buffer).await;
-        let received = result?;
-
-        if received == 0 {
-            writer.shutdown().await?;
-            return Ok(());
-        }
-
-        let BufResult(result, sent) = writer.write_all(returned.slice(..received)).await;
-        result?;
-        buffer = sent.into_inner();
-    }
+    writer.shutdown().await?;
+    Ok(())
 }
 
-async fn arctic_pump(stream: SharedFd, writer: SharedFd) -> Result<()> {
+async fn arctic_pump(
+    stream: SharedFd,
+    writer: SharedFd,
+    half_close: Option<HalfClose>,
+) -> Result<()> {
     use arctic_rt::buffer::SliceTrait;
-    let mut buffer = vec![0; BUFFER_SIZE];
 
-    loop {
-        let (result, returned) = Op::recv(&stream, buffer, 0).await?;
-        let received = result?;
+    transfer(
+        half_close,
+        async |buffer| {
+            let (result, returned) = Op::recv(&stream, buffer, 0).await?;
+            Ok((result?, returned))
+        },
+        async |buffer, n| {
+            let mut remaining = buffer.slice(..n)?;
 
-        if received == 0 {
-            Op::shutdown(&writer, libc::SHUT_WR).await??;
-            return Ok(());
-        }
+            while !remaining.is_empty() {
+                let (result, returned) = Op::send(&writer, remaining, libc::MSG_NOSIGNAL).await?;
+                let sent = result?;
 
-        let mut remaining = returned.slice(..received)?;
+                if sent == 0 {
+                    return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                }
 
-        while !remaining.is_empty() {
-            let (result, returned) = Op::send(&writer, remaining, libc::MSG_NOSIGNAL).await?;
-            let sent = result?;
-
-            if sent == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                remaining = returned.slice(sent..)?;
             }
 
-            remaining = returned.slice(sent..)?;
-        }
+            Ok(remaining.into_inner())
+        },
+    )
+    .await?;
 
-        buffer = remaining.into_inner();
+    Op::shutdown(&writer, libc::SHUT_WR).await??;
+    Ok(())
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use anyhow::Result;
+    use net_benches::HalfClose;
+
+    use super::{BUFFER_SIZE, transfer};
+
+    #[test]
+    fn response_waits_for_eof_after_the_entire_request() -> Result<()> {
+        let spec = HalfClose {
+            request_bytes: 5,
+            response_bytes: BUFFER_SIZE + 1,
+        };
+
+        let mut reads = [2, 3, 0].into_iter();
+        let has_eof = Cell::new(false);
+        let mut writes = Vec::new();
+
+        smol::block_on(transfer(
+            Some(spec),
+            async |mut buffer| {
+                let n = reads.next().expect("no reads after EOF");
+                buffer[..n].fill(0x55);
+                has_eof.set(n == 0);
+                Ok((n, buffer))
+            },
+            async |buffer, n| {
+                assert!(has_eof.get(), "response started before FIN");
+                assert!(buffer[..n].iter().all(|&b| b == 0xaa));
+                writes.push(n);
+                Ok(buffer)
+            },
+        ))?;
+
+        assert_eq!(writes, [BUFFER_SIZE, 1]);
+        Ok(())
     }
 }

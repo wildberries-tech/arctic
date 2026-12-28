@@ -37,27 +37,33 @@ pub enum ProxyProfile {
     FullDuplex,
     SlowClient,
     SlowUpstream,
+    HalfClose,
 }
 
 impl ProxyProfile {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::SmallPackets,
         Self::LargePackets,
         Self::FullDuplex,
         Self::SlowClient,
         Self::SlowUpstream,
+        Self::HalfClose,
     ];
 
     pub fn payload_bytes(self) -> usize {
         match self {
             Self::SmallPackets => 64,
             Self::LargePackets => 64 * 1024,
+            Self::HalfClose => HalfClose::PROXY.request_bytes,
             _ => 16 * 1024,
         }
     }
 
     pub fn is_streaming(self) -> bool {
-        !matches!(self, Self::SmallPackets | Self::LargePackets)
+        matches!(
+            self,
+            Self::FullDuplex | Self::SlowClient | Self::SlowUpstream
+        )
     }
 }
 
@@ -74,11 +80,25 @@ pub struct Upstream {
     pub traffic: Traffic,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HalfClose {
+    pub request_bytes: usize,
+    pub response_bytes: usize,
+}
+
+impl HalfClose {
+    pub const PROXY: Self = Self {
+        request_bytes: 4096,
+        response_bytes: 65536,
+    };
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TcpServer {
     pub address: SocketAddr,
     pub runtime: Runtime,
     pub upstream: Option<SocketAddr>,
+    pub half_close: Option<HalfClose>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -87,6 +107,8 @@ pub struct ChurnLoad {
     pub connections: usize,
     pub cycles_per_client: u32,
     pub payload_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_bytes: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -16,7 +16,8 @@
   <section>
     <h2>Run {section.number} · {section.name}{{ if section.profile }} / {section.profile}{{ endif }} · {section.size}</h2>
     {{ if section.churn }}
-    <p>loadgen → server · {section.run.connections} parallel clients × {section.run.cycles_per_client} fresh connections</p>
+    <p>loadgen → server{{ if section.profile }} → upstream{{ endif }} · {section.run.connections} parallel clients × {section.cycles} fresh connections</p>
+    {{ if section.half_close }}<p>TTFB starts after the client shuts down writes. Responses begin only after EOF.</p>{{ endif }}
     {{ else }}
     <p>loadgen → server{{ if section.profile }} → upstream{{ endif }} · {section.run.connections} connections × {section.run.requests_per_connection} {{ if section.streaming }}chunks per active direction{{ else }}requests{{ endif }}</p>
     {{ endif }}

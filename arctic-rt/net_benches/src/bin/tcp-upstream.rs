@@ -1,11 +1,11 @@
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::Builder;
 
 use anyhow::{Result, ensure};
-use net_benches::traffic::configure;
-use net_benches::{Traffic, Upstream, parameters};
+use net_benches::traffic::{PendingRequest, configure};
+use net_benches::{HalfClose, ProxyProfile, Traffic, Upstream, parameters};
 use serde_json::json;
 
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
@@ -49,6 +49,35 @@ fn main() -> Result<()> {
 
 fn handle(mut stream: TcpStream, traffic: Traffic) -> Result<()> {
     configure(&stream)?;
+
+    if traffic.profile == ProxyProfile::HalfClose {
+        let spec = HalfClose::PROXY;
+        let mut request = PendingRequest::new(spec);
+        let mut buffer = [0; 16 * 1024];
+
+        loop {
+            let n = stream.read(&mut buffer)?;
+
+            if n == 0 {
+                break;
+            }
+
+            request.consume(&buffer[..n])?;
+        }
+
+        buffer.fill(request.finish()?);
+        let mut remaining = spec.response_bytes;
+
+        while remaining > 0 {
+            let n = remaining.min(buffer.len());
+            stream.write_all(&buffer[..n])?;
+            remaining -= n;
+        }
+
+        stream.shutdown(Shutdown::Write)?;
+        return Ok(());
+    }
+
     stream.write_all(b"R")?;
 
     if traffic.profile.is_streaming() {

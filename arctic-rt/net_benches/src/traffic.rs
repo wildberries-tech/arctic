@@ -5,12 +5,12 @@ use std::sync::mpsc;
 use std::thread::{self, Builder};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{ProxyProfile, Traffic, parameters};
+use crate::{HalfClose, ProxyProfile, Traffic, parameters};
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -38,6 +38,41 @@ pub fn configure(stream: &TcpStream) -> Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     Ok(())
+}
+
+// A request consists of one repeated byte. Its complement identifies the response.
+#[derive(Debug)]
+pub struct PendingRequest {
+    remaining: usize,
+    tag: Option<u8>,
+}
+
+impl PendingRequest {
+    pub fn new(spec: HalfClose) -> Self {
+        Self {
+            remaining: spec.request_bytes,
+            tag: None,
+        }
+    }
+
+    pub fn consume(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(bytes.len() <= self.remaining, "trailing request data");
+        let first = bytes.first().context("empty request chunk")?;
+        let tag = *self.tag.get_or_insert(*first);
+
+        ensure!(
+            bytes.iter().all(|&byte| byte == tag),
+            "invalid request data"
+        );
+
+        self.remaining -= bytes.len();
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<u8> {
+        ensure!(self.remaining == 0, "truncated half-close request");
+        Ok(!self.tag.context("empty half-close request")?)
+    }
 }
 
 impl Traffic {

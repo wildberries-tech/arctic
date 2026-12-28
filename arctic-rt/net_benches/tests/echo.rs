@@ -57,6 +57,11 @@ exec sh -c "$1"
     let churn = &mut config["scenarios"]["tcp_connection_churn"];
     churn["port"] = i64::from(port).into();
     churn["cycles_per_client"] = 10.into();
+    let half_close = &mut config["scenarios"]["tcp_half_close"];
+    half_close["port"] = i64::from(port).into();
+    half_close["connections"] = 2.into();
+    half_close["cycles_per_client"] = 3.into();
+    config["scenarios"]["tcp_proxy"]["half_close_cycles_per_client"] = 3.into();
     config["scenarios"]["tcp_proxy"]["connections"] = 2.into();
     config["scenarios"]["tcp_proxy"]["upstream_port"] = i64::from(backend).into();
     fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
@@ -80,8 +85,11 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
-    assert_eq!(html.matches("<svg").count(), 48);
-    assert_eq!(html.matches("<section>").count(), 12);
+    assert_eq!(html.matches("<svg").count(), 64);
+    assert_eq!(html.matches("<section>").count(), 16);
+    assert_eq!(html.matches("TCP half-close").count(), 3);
+    assert!(html.contains("TCP proxy / half_close"));
+    assert!(html.contains("Mean TTFB"));
     assert!(html.contains("TCP connection churn"));
     assert!(html.contains("Connections/s"));
     assert_eq!(html.matches("TCP streaming").count(), 3);
@@ -148,7 +156,7 @@ exec sh -c "$1"
         }
     }
 
-    for i in 78..=84 {
+    for i in 85..=91 {
         let file = format!("{i:03}.json");
         let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
 
@@ -168,6 +176,37 @@ exec sh -c "$1"
 
         assert!(rate > 0.0);
         assert!(html.contains(&file));
+    }
+
+    let cases = [
+        (78, 65536, 3),
+        (92, 4096, 2),
+        (99, 65536, 2),
+        (106, 1048576, 2),
+    ];
+
+    for (first, size, role_count) in cases {
+        for i in first..first + 7 {
+            let file = format!("{i:03}.json");
+            let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
+
+            let roles = report["reports"]
+                .as_array()
+                .context("missing half-close roles")?;
+
+            let metrics = &roles[0]["metrics"];
+            assert_eq!(roles.len(), role_count);
+            assert_eq!(report["driver_parameters"]["response_bytes"], size);
+            assert_eq!(metrics["completed_connections"], 6);
+            assert_eq!(metrics["errors"], 0);
+            assert_eq!(metrics["incomplete_responses"], 0);
+            assert!(metrics["mean_ttfb_us"].as_f64().is_some_and(|v| v > 0.));
+            assert!(html.contains(&file));
+
+            for service in &roles[1..] {
+                assert_eq!(service["metrics"]["accepted"], 6);
+            }
+        }
     }
 
     fs::remove_dir_all(dir)?;
