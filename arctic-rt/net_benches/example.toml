@@ -56,3 +56,10 @@ cycles_per_client = 32
 request_bytes = 4096
 response_bytes = [4096, 65536, 1048576]
 runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+
+[scenarios.tcp_idle]
+enabled = true
+port = 9002
+connections = 1000
+idle_ms = 5000
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]

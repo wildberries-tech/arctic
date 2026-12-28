@@ -101,6 +101,12 @@ pub struct TcpServer {
     pub half_close: Option<HalfClose>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IdleLoad {
+    pub address: SocketAddr,
+    pub connections: usize,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ChurnLoad {
     pub address: SocketAddr,

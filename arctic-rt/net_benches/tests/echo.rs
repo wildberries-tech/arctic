@@ -23,6 +23,7 @@ printf '{"target":{"name":"tcp-echo-server"},"executable":"%s"}\n' "$SERVER"
 printf '{"target":{"name":"tcp-echo-loadgen"},"executable":"%s"}\n' "$LOADGEN"
 printf '{"target":{"name":"tcp-upstream"},"executable":"%s"}\n' "$UPSTREAM"
 printf '{"target":{"name":"tcp-churn-loadgen"},"executable":"%s"}\n' "$CHURN"
+printf '{"target":{"name":"tcp-idle-loadgen"},"executable":"%s"}\n' "$IDLE"
 "#,
         ),
         (
@@ -64,6 +65,12 @@ exec sh -c "$1"
     config["scenarios"]["tcp_proxy"]["half_close_cycles_per_client"] = 3.into();
     config["scenarios"]["tcp_proxy"]["connections"] = 2.into();
     config["scenarios"]["tcp_proxy"]["upstream_port"] = i64::from(backend).into();
+
+    let idle = &mut config["scenarios"]["tcp_idle"];
+    idle["port"] = i64::from(port).into();
+    idle["connections"] = 32.into();
+    idle["idle_ms"] = 50.into();
+
     fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
@@ -73,6 +80,7 @@ exec sh -c "$1"
         .env("LOADGEN", env!("CARGO_BIN_EXE_tcp-echo-loadgen"))
         .env("UPSTREAM", env!("CARGO_BIN_EXE_tcp-upstream"))
         .env("CHURN", env!("CARGO_BIN_EXE_tcp-churn-loadgen"))
+        .env("IDLE", env!("CARGO_BIN_EXE_tcp-idle-loadgen"))
         .args(["test.toml", "reports"])
         .output()?;
 
@@ -85,8 +93,12 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
-    assert_eq!(html.matches("<svg").count(), 64);
-    assert_eq!(html.matches("<section>").count(), 16);
+    assert_eq!(html.matches("<svg").count(), 68);
+    assert_eq!(html.matches("<section>").count(), 17);
+    assert!(html.contains("TCP idle"));
+    assert!(html.contains("Idle CPU"));
+    assert!(html.contains("Server RSS"));
+    assert!(html.contains("P99 wake RTT"));
     assert_eq!(html.matches("TCP half-close").count(), 3);
     assert!(html.contains("TCP proxy / half_close"));
     assert!(html.contains("Mean TTFB"));
@@ -207,6 +219,24 @@ exec sh -c "$1"
                 assert_eq!(service["metrics"]["accepted"], 6);
             }
         }
+    }
+
+    for i in 113..=119 {
+        let file = format!("{i:03}.json");
+        let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
+        let roles = report["reports"].as_array().context("missing idle roles")?;
+        let driver = &roles[0]["metrics"];
+        let server = &roles[1]["metrics"];
+        assert_eq!(report["run"]["scenario"], "tcp_idle");
+        assert_eq!(roles.len(), 2);
+        assert_eq!(driver["verified_connections"], 32);
+        assert_eq!(server["accepted"], 32);
+        assert!(driver["mean_wake_us"].as_f64().is_some_and(|v| v > 0.));
+        assert!(driver["p99_wake_us"].as_f64().is_some_and(|v| v > 0.));
+        assert!(server["idle_s"].as_f64().is_some_and(|v| v >= 0.05));
+        assert!(server["idle_cpu_percent"].as_f64().is_some_and(|v| v >= 0.));
+        assert!(server["rss_kib"].as_u64().is_some_and(|v| v > 0));
+        assert!(html.contains(&file));
     }
 
     fs::remove_dir_all(dir)?;

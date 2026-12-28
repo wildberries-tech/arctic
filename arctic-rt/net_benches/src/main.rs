@@ -5,7 +5,8 @@ mod scenario;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 use anyhow::{Context, Result, ensure};
@@ -77,7 +78,19 @@ fn execute(plan: &Plan<'_>, paths: &BTreeMap<String, PathBuf>) -> Result<Value> 
         services.push(service);
     }
 
-    let driver = start(&plan.driver)?;
+    let mut driver = start(&plan.driver)?;
+
+    if let Some(idle_ms) = plan.idle_ms {
+        let server = services.last_mut().context("missing idle server")?;
+        driver.ready().context("warming up idle connections")?;
+        server.signal(b'I')?;
+        server.ready().context("starting idle measurement")?;
+        thread::sleep(Duration::from_millis(idle_ms));
+        server.signal(b'S')?;
+        server.ready().context("finishing idle measurement")?;
+        driver.signal(b'W')?;
+    }
+
     let mut reports = vec![driver.finish()?];
 
     while let Some(service) = services.pop() {
@@ -114,13 +127,19 @@ fn main() -> Result<()> {
         let file = format!("{:03}.json", i + 1);
         let path = dir.join(&file);
 
+        let workload = match plan.idle_ms {
+            Some(ms) => format!(
+                "{} idle connections for {ms} ms",
+                plan.driver.params["connections"]
+            ),
+            None => format!("{:?} {} B", plan.profile, plan.payload_bytes),
+        };
+
         eprintln!(
-            "{}/{} {:?} {:?} {} B -> {}",
+            "{}/{} {:?} {workload} -> {}",
             i + 1,
             plans.len(),
             plan.runtime,
-            plan.profile,
-            plan.payload_bytes,
             path.display()
         );
 

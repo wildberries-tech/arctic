@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
@@ -78,6 +78,12 @@ impl Session {
         let sent = io::copy(&mut file, stdin).context("uploading worker")?;
         ensure!(sent == size, "binary changed during upload");
         Ok(session)
+    }
+
+    pub fn signal(&mut self, command: u8) -> Result<()> {
+        let input = self.child.stdin.as_mut().context("missing SSH stdin")?;
+        input.write_all(&[command])?;
+        Ok(())
     }
 
     pub fn ready(&mut self) -> Result<()> {

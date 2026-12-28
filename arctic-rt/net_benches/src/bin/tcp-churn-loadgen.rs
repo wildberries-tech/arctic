@@ -113,11 +113,11 @@ fn run(load: ChurnLoad) -> Result<Value> {
                         Ok(result) => result,
                         Err(error) if load.response_bytes.is_some() => {
                             timings.errors += 1;
-                    
+
                             let is_incomplete = error
                                 .downcast_ref::<std::io::Error>()
                                 .is_some_and(|e| e.kind() == ErrorKind::UnexpectedEof);
-                    
+
                             timings.incomplete += u64::from(is_incomplete);
                             eprintln!("client {id}, cycle {seq}: {error:#}");
                             break;

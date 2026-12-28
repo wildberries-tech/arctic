@@ -1,14 +1,16 @@
 #[path = "../../../benches/support/profile.rs"]
 mod profile;
 
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::process;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::Builder;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 
 use arctic_rt::io::SharedFd;
 use arctic_rt::io::traits::{Device, SocketDevice};
@@ -16,7 +18,7 @@ use arctic_rt::op::Op;
 use monoio::io::{AsyncReadRent, AsyncWriteRent, Splitable};
 use net_benches::traffic::PendingRequest;
 use net_benches::{HalfClose, Runtime, TcpServer, parameters};
-use serde_json::json;
+use serde_json::{Value, json};
 use smol::LocalExecutor;
 use smol::future::try_zip;
 use smol::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -27,17 +29,81 @@ use crate::profile::Profile;
 const BUFFER_SIZE: usize = 16 * 1024;
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 
+fn notify_ready() -> io::Result<()> {
+    writeln!(io::stdout(), "READY")?;
+    io::stdout().flush()
+}
+
+fn process_cpu() -> Result<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    // SAFETY: clock_gettime writes to a valid timespec and retains no pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+
+    Ok(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+}
+
+fn idle_metrics(input: &mut impl Read) -> Result<Value> {
+    let start = Instant::now();
+    let cpu = process_cpu()?;
+    notify_ready()?;
+    let mut command = [0];
+    input.read_exact(&mut command)?;
+    ensure!(command == *b"S", "expected idle stop command");
+    let consumed = process_cpu()?.saturating_sub(cpu);
+    let elapsed = start.elapsed().as_secs_f64();
+
+    // Sample memory while all sockets are still idle, outside the CPU interval.
+    let rollup = fs::read_to_string("/proc/self/smaps_rollup")?;
+
+    let rss_kib: u64 = rollup
+        .lines()
+        .find_map(|line| line.strip_prefix("Rss:"))
+        .and_then(|rss| rss.split_whitespace().next())
+        .context("missing process RSS")?
+        .parse()?;
+
+    Ok(json!({
+        "idle_s": elapsed,
+        "idle_cpu_percent": consumed.as_secs_f64() * 100. / elapsed,
+        "rss_kib": rss_kib,
+    }))
+}
+
+fn control() -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut command = [0];
+    let mut report = json!({});
+
+    if input.read(&mut command)? != 0 {
+        ensure!(command == *b"I", "expected idle start command");
+        report = idle_metrics(&mut input)?;
+        notify_ready()?;
+        ensure!(input.read(&mut command)? == 0, "expected shutdown");
+    }
+
+    report["accepted"] = json!(ACCEPTED.load(Ordering::Relaxed));
+    writeln!(io::stdout(), "{report}")?;
+    Ok(())
+}
+
 fn ready() -> io::Result<()> {
     // SSH disconnects stop the server even if the orchestrator crashes.
     Builder::new().spawn(|| {
-        let _ = io::stdin().read(&mut [0]);
-        let report = json!({"accepted": ACCEPTED.load(Ordering::Relaxed)});
-        let _ = writeln!(io::stdout(), "{report}");
+        if let Err(error) = control() {
+            eprintln!("server control failed: {error:#}");
+            process::exit(1);
+        }
+
         process::exit(0);
     })?;
 
-    writeln!(io::stdout(), "READY")?;
-    io::stdout().flush()
+    notify_ready()
 }
 
 async fn connection(future: impl Future<Output = Result<()>>) {

@@ -13,6 +13,15 @@ use crate::scenario::{Config, Plan, Scenario};
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum Metrics {
+    Idle {
+        verified_connections: u64,
+        mean_wake_us: f64,
+        p99_wake_us: f64,
+        #[serde(skip)]
+        idle_cpu_percent: f64,
+        #[serde(skip)]
+        rss_kib: u64,
+    },
     Exchange {
         requests_per_s: f64,
         payload_bytes_per_s_each_way: f64,
@@ -51,7 +60,33 @@ impl Metrics {
             .find(|r| r["role"] == "loadgen")
             .context("missing loadgen report")?;
 
-        let metrics = Self::deserialize(&driver["metrics"])?;
+        let mut metrics = Self::deserialize(&driver["metrics"])?;
+
+        if let Self::Idle {
+            verified_connections,
+            idle_cpu_percent,
+            rss_kib,
+            ..
+        } = &mut metrics
+        {
+            let server = rows
+                .iter()
+                .find(|r| r["role"] == "server")
+                .context("missing idle server report")?;
+
+            let sample = &server["metrics"];
+
+            anyhow::ensure!(
+                sample["accepted"] == *verified_connections,
+                "idle connection count mismatch"
+            );
+
+            *idle_cpu_percent = sample["idle_cpu_percent"]
+                .as_f64()
+                .context("missing idle CPU time")?;
+
+            *rss_kib = sample["rss_kib"].as_u64().context("missing idle RSS")?;
+        }
 
         if let Self::HalfClose {
             errors,
@@ -101,6 +136,18 @@ impl Metrics {
         const MIB: f64 = 1048576.;
 
         match *self {
+            Self::Idle {
+                idle_cpu_percent,
+                rss_kib,
+                mean_wake_us,
+                p99_wake_us,
+                ..
+            } => [
+                idle_cpu_percent,
+                rss_kib as f64 / 1024.,
+                mean_wake_us,
+                p99_wake_us,
+            ],
             Self::Exchange {
                 requests_per_s,
                 payload_bytes_per_s_each_way,
@@ -168,6 +215,14 @@ fn color(runtime: Runtime) -> RGBColor {
     }
 }
 
+fn format_metric(value: f64) -> String {
+    if value > 0. && value < 0.01 {
+        format!("{value:.5}")
+    } else {
+        format!("{value:.2}")
+    }
+}
+
 fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
     let value = |row: &Measurement| row.result.as_ref().ok().map(|m| m.values()[column]);
 
@@ -198,7 +253,7 @@ fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
                 );
 
                 area.draw(&bar)?;
-                area.draw_text(&format!("{n:.2}"), &text, (108 + width, y + 3))?;
+                area.draw_text(&format_metric(n), &text, (108 + width, y + 3))?;
             } else {
                 area.draw_text("Failed", &text, (108, y + 3))?;
             }
@@ -262,6 +317,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             Scenario::Proxy(_) => "TCP proxy",
             Scenario::ConnectionChurn(_) => "TCP connection churn",
             Scenario::HalfClose(_) => "TCP half-close",
+            Scenario::Idle(_) => "TCP idle",
         };
 
         let is_churn = matches!(scenario, Scenario::ConnectionChurn(_));
@@ -275,7 +331,14 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             Some(ProxyProfile::SlowClient | ProxyProfile::SlowUpstream)
         );
 
-        let titles = if plan.half_close.is_some() {
+        let titles = if plan.idle_ms.is_some() {
+            [
+                "Idle CPU (%) ↓",
+                "Server RSS (MiB) ↓",
+                "Mean wake RTT (µs) ↓",
+                "P99 wake RTT (µs) ↓",
+            ]
+        } else if plan.half_close.is_some() {
             [
                 "Connections/s ↑",
                 "Response MiB/s ↑",
@@ -312,7 +375,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
                 .result
                 .as_ref()
                 .ok()
-                .map(|m| m.values().map(|v| format!("{v:.2}")));
+                .map(|m| m.values().map(format_metric));
 
             data.push(json!({
                 "runtime": plan.runtime,
@@ -330,6 +393,9 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
                 size_label(bytes),
                 size_label(spec.response_bytes)
             ),
+            None if plan.idle_ms.is_some() => {
+                format!("{} connections", plan.driver.params["connections"])
+            }
             None => size_label(bytes),
         };
 
@@ -337,6 +403,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),
+            "idle_ms": plan.idle_ms,
             "cycles": plan.driver.params["cycles_per_client"], "half_close": plan.half_close.is_some(),
             "plots": plots, "rows": data, "titles": titles,
         }));
@@ -365,6 +432,7 @@ mod tests {
         input["scenarios"]["tcp_streaming"]["enabled"] = false.into();
         input["scenarios"]["tcp_connection_churn"]["enabled"] = false.into();
         input["scenarios"]["tcp_half_close"]["enabled"] = false.into();
+        input["scenarios"]["tcp_idle"]["enabled"] = false.into();
         input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
         input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
         let config: Config = input.try_into()?;

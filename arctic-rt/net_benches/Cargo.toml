@@ -46,5 +46,9 @@ name = "tcp-churn-loadgen"
 required-features = ["workers"]
 
 [[bin]]
+name = "tcp-idle-loadgen"
+required-features = ["workers"]
+
+[[bin]]
 name = "tcp-echo-loadgen"
 required-features = ["workers"]

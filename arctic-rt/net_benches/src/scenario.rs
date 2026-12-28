@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use net_benches::{
-    ChurnLoad, EchoLoad, HalfClose, ProxyProfile, Runtime, TcpServer, Traffic, Upstream,
+    ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, TcpServer, Traffic, Upstream,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -170,6 +170,18 @@ pub struct TcpConnectionChurn {
     runtimes: Vec<Runtime>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpIdle {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    connections: usize,
+    idle_ms: u64,
+    #[serde(default = "runtimes")]
+    runtimes: Vec<Runtime>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "scenario")]
 pub enum Scenario {
@@ -183,6 +195,8 @@ pub enum Scenario {
     ConnectionChurn(TcpConnectionChurn),
     #[serde(rename = "tcp_half_close")]
     HalfClose(TcpHalfClose),
+    #[serde(rename = "tcp_idle")]
+    Idle(TcpIdle),
 }
 
 fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Error> {
@@ -194,6 +208,7 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         tcp_proxy: Option<TcpProxy>,
         tcp_connection_churn: Option<TcpConnectionChurn>,
         tcp_half_close: Option<TcpHalfClose>,
+        tcp_idle: Option<TcpIdle>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -219,6 +234,10 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         runs.push(Scenario::HalfClose(spec));
     }
 
+    if let Some(idle) = sections.tcp_idle.filter(|s| s.enabled) {
+        runs.push(Scenario::Idle(idle));
+    }
+
     Ok(runs)
 }
 
@@ -237,6 +256,7 @@ pub struct Plan<'a> {
     pub payload_bytes: usize,
     pub profile: Option<ProxyProfile>,
     pub half_close: Option<HalfClose>,
+    pub idle_ms: Option<u64>,
     pub services: Vec<Worker<'a>>,
     pub driver: Worker<'a>,
 }
@@ -285,6 +305,7 @@ impl Config {
                 s.requests_per_connection,
                 &s.runtimes,
             ),
+            Scenario::Idle(s) => (s.port, s.connections, 1, &s.runtimes),
             Scenario::HalfClose(s) => (s.port, s.connections, s.cycles_per_client, &s.runtimes),
             Scenario::ConnectionChurn(s) => {
                 (s.port, s.connections, s.cycles_per_client, &s.runtimes)
@@ -294,10 +315,30 @@ impl Config {
         let server = &self.machines.server;
         let address = server.endpoint(port, Role::Server)?;
         validate_list(runtimes, "runtime")?;
-        ensure!(
-            (1..=1024).contains(&connections),
-            "connections must be 1..=1024"
-        );
+
+        let idle_ms = match scenario {
+            Scenario::Idle(s) => {
+                ensure!(
+                    (1..=65535).contains(&connections),
+                    "idle connections must be 1..=65535"
+                );
+
+                ensure!(
+                    (1..=86400000).contains(&s.idle_ms),
+                    "idle_ms must be 1..=86400000"
+                );
+
+                Some(s.idle_ms)
+            }
+            _ => {
+                ensure!(
+                    (1..=1024).contains(&connections),
+                    "connections must be 1..=1024"
+                );
+
+                None
+            }
+        };
 
         if matches!(
             scenario,
@@ -340,34 +381,41 @@ impl Config {
                     }),
                 });
 
-                let (binary, params) =
-                    if half_close.is_some() || matches!(scenario, Scenario::ConnectionChurn(_)) {
-                        let cycles_per_client = match scenario {
-                            Scenario::Proxy(proxy) => proxy.half_close_cycles_per_client,
-                            _ => iterations,
-                        };
-
-                        let load = ChurnLoad {
+                let (binary, params) = if idle_ms.is_some() {
+                    (
+                        "tcp-idle-loadgen",
+                        json!(IdleLoad {
                             address,
-                            connections,
-                            payload_bytes: size,
-                            cycles_per_client,
-                            response_bytes: half_close.map(|spec| spec.response_bytes),
-                        };
-
-                        ("tcp-churn-loadgen", json!(load))
-                    } else {
-                        let load = EchoLoad {
-                            address,
-                            connections,
-                            payload_bytes: size,
-                            requests_per_connection: iterations,
-                            streaming_echo: matches!(scenario, Scenario::Streaming(_)),
-                            traffic,
-                        };
-
-                        ("tcp-echo-loadgen", json!(load))
+                            connections
+                        }),
+                    )
+                } else if half_close.is_some() || matches!(scenario, Scenario::ConnectionChurn(_)) {
+                    let cycles_per_client = match scenario {
+                        Scenario::Proxy(proxy) => proxy.half_close_cycles_per_client,
+                        _ => iterations,
                     };
+
+                    let load = ChurnLoad {
+                        address,
+                        connections,
+                        payload_bytes: size,
+                        cycles_per_client,
+                        response_bytes: half_close.map(|spec| spec.response_bytes),
+                    };
+
+                    ("tcp-churn-loadgen", json!(load))
+                } else {
+                    let load = EchoLoad {
+                        address,
+                        connections,
+                        payload_bytes: size,
+                        requests_per_connection: iterations,
+                        streaming_echo: matches!(scenario, Scenario::Streaming(_)),
+                        traffic,
+                    };
+
+                    ("tcp-echo-loadgen", json!(load))
+                };
 
                 plans.push(Plan {
                     run,
@@ -375,6 +423,7 @@ impl Config {
                     payload_bytes: size,
                     profile: traffic.map(|t| t.profile),
                     half_close,
+                    idle_ms,
                     services,
                     driver: Worker {
                         role: Role::Loadgen,
@@ -398,6 +447,7 @@ impl Config {
                     add(size, None, None);
                 }
             }
+            Scenario::Idle(_) => add(0, None, None),
             Scenario::ConnectionChurn(churn) => {
                 ensure!(
                     churn.payload_bytes <= 1048576,
@@ -497,6 +547,7 @@ mod tests {
         input["scenarios"][disabled]["enabled"] = false.into();
         input["scenarios"]["tcp_connection_churn"]["enabled"] = false.into();
         input["scenarios"]["tcp_half_close"]["enabled"] = false.into();
+        input["scenarios"]["tcp_idle"]["enabled"] = false.into();
         let mut config: Config = input.try_into().expect("valid echo config");
         config.machines.upstream = None;
 
@@ -518,7 +569,7 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 112);
+        assert_eq!(plans.len(), 119);
         let echo = &plans[0];
 
         for plan in &plans[42..84] {
@@ -532,6 +583,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn idle_connections_are_not_limited_by_loadgen_threads() {
+        let input = EXAMPLE.replace("connections = 1000", "connections = 10000");
+        let mut config: Config = toml::from_str(&input).expect("valid idle config");
+
+        config
+            .runs
+            .retain(|run| matches!(run, super::Scenario::Idle(_)));
+
+        config.machines.upstream = None;
+        let plans = config.plans().expect("idle needs only two machines");
+        assert_eq!(plans.len(), 7);
+        assert_eq!(plans[0].driver.params["connections"], 10000);
+        assert_eq!(plans[0].idle_ms, Some(5000));
+    }
+
+    #[test_case("idle_ms = 5000", "idle_ms = 0"; "no idle time")]
+    #[test_case("connections = 1000", "connections = 0"; "no idle sockets")]
     #[test_case("cycles_per_client = 256", "cycles_per_client = 0"; "empty churn")]
     #[test_case("request_bytes = 4096", "request_bytes = 0"; "empty half-close request")]
     #[test_case("[4096, 65536, 1048576]", "[4096, 4096]"; "duplicate half-close response")]

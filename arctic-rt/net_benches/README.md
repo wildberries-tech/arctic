@@ -35,10 +35,11 @@ only when the proxy scenario is enabled. The section name assigns the role.
   and the load generator connects to it directly. Allow the configured TCP port between machines.
   Use a private test network: the echo service does not authenticate clients.
 - Configure workloads independently in `[scenarios.tcp_echo]`, `[scenarios.tcp_streaming]`,
-  `[scenarios.tcp_proxy]`, `[scenarios.tcp_connection_churn]` and `[scenarios.tcp_half_close]`.
+  `[scenarios.tcp_proxy]`, `[scenarios.tcp_connection_churn]`, `[scenarios.tcp_half_close]`
+    and `[scenarios.tcp_idle]`.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
   At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
-  churn and half-close in that order, producing 112 measurements in one report. The runner validates the
+  churn, half-close and idle in that order, producing 119 measurements in one report. The runner validates the
   configuration before building.
 - Remote hosts need a POSIX-compatible login shell, standard Linux utilities
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
@@ -156,9 +157,25 @@ The JSON records errors and incomplete responses (early EOF). Each client stops 
 failure. Failed measurements are flagged rather than ranked. Keep the combined connection count
 for churn and half-close within the load generator's ephemeral port budget.
 
+## TCP idle
+
+`[scenarios.tcp_idle]` uses the load generator and echo server. A single client thread opens
+`connections` sockets and verifies an 8-byte echo on each. Once all sockets are ready, the
+orchestrator starts server sampling and waits `idle_ms` without sending application traffic.
+The actual interval (`idle_s` in JSON) includes SSH control latency. After sampling stops,
+the client sends a different probe on each original socket. A failed probe fails the run.
+The client never reconnects.
+
+The report shows server process CPU usage (100% is one core) and resident memory just before
+the wake probes. RSS comes from `/proc/self/smaps_rollup` and excludes kernel socket memory.
+Mean and P99 wake RTT measure individual sequential probes, not a simultaneous wake-up burst.
+
+The example holds 1,000 connections for 5 seconds per runtime. Check `ulimit -n` on both hosts
+and the load generator's ephemeral port budget before increasing the count.
+
 ## Local checks
 
 Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming, 42 proxy,
-7 connection churn and 21 half-close measurements.
+7 connection churn, 21 half-close and 7 idle measurements.
 The integration test substitutes native binaries and local pipes for the cross-build and SSH
 transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.
