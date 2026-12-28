@@ -33,17 +33,17 @@
     </div>
     <div class="scroll"><table>
       <thead>
-        <tr><th rowspan="2">Runtime</th><th colspan="2">Main ring · SQ / CQ</th><th rowspan="2">Setup flags<br>both profiles</th><th rowspan="2">Scheduler control</th><th colspan="2">Interval</th></tr>
+        <tr><th rowspan="2">Runtime</th><th rowspan="2">Version</th><th colspan="2">Main ring · SQ / CQ</th><th rowspan="2">Setup flags<br>both profiles</th><th rowspan="2">Scheduler control</th><th colspan="2">Interval</th></tr>
         <tr><th>matched</th><th>defaults</th><th>matched</th><th>defaults</th></tr>
       </thead>
       <tbody>{{ for row in settings.rows }}<tr>
-        <th scope="row">{row.name}</th>
+        <th scope="row">{row.name}</th><td>{row.version}</td>
         {{ if row.has_ring }}<td>{row.matched_ring}</td><td>{row.default_ring}</td><td>0</td>{{ else }}<td>—</td><td>—</td><td>—</td>{{ endif }}
         <td>{row.control}</td>
         {{ if row.has_interval }}<td>{row.matched_interval}</td><td>{row.default_interval}</td>{{ else }}<td>—</td><td>—</td>{{ endif }}
       </tr>{{ endfor }}</tbody>
     </table></div>
-    <p class="note">Reference settings for the current builders and runtime versions, not telemetry from cached runs. CQ size is kernel-selected. Auxiliary rings may differ. A dash means no io_uring ring or no comparable scheduler control. Arctic’s 0 means drain all ready tasks; the two scheduler controls are not equivalent.</p>
+    <p class="note">Versions refer to the report build. Measurement tables show the version recorded by each benchmark, or a dash for older results without version metadata. CQ size is kernel-selected. Auxiliary rings may differ. A dash means no io_uring ring or no comparable scheduler control. Arctic’s 0 means drain all ready tasks; the two scheduler controls are not equivalent.</p>
   </section>
   <nav aria-label="Jump to scenario">{{ for group in groups }}<a href="#group-{@index}">{group.suite} / {group.profile}</a>{{ endfor }}</nav>
   <aside>
@@ -75,10 +75,11 @@
         <details>
           <summary>Measurements</summary>
           <div class="scroll"><table>
-            <thead><tr>{{ if card.axis }}<th>{card.axis}</th>{{ endif }}<th>Runtime</th>{{ for col in card.columns }}<th>{col}</th>{{ endfor }}</tr></thead>
+            <thead><tr>{{ if card.axis }}<th>{card.axis}</th>{{ endif }}<th>Runtime</th><th>Version</th>{{ for col in card.columns }}<th>{col}</th>{{ endfor }}</tr></thead>
             <tbody>{{ for row in card.rows }}<tr>
               {{ if card.axis }}<td>{row.parameter}</td>{{ endif }}
               <th scope="row">{{ if row.link }}<a href="{row.link}">{row.name}</a>{{ else }}{row.name}{{ endif }}</th>
+              <td>{row.version}</td>
               {{ for cell in row.cells }}<td>{cell}</td>{{ endfor }}
             </tr>{{ endfor }}</tbody>
           </table></div>

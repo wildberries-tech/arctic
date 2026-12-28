@@ -572,6 +572,7 @@ fn render(
 
             data.push(json!({
                 "runtime": plan.runtime,
+                "version": environment.runtime_version(plan.runtime).unwrap_or("—"),
                 "samples": row.samples,
                 "file": row.file,
                 "values": values,

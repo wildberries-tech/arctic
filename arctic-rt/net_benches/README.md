@@ -33,6 +33,8 @@ socket settings requested by the benchmark. Times are Unix milliseconds on the o
 The worker build records the compiler identified by Cargo's `RUSTC -vV`, target, target features,
 profile, optimization and debug settings, matched executor settings and runtime versions resolved
 in `Cargo.lock`. These describe the worker build, not a compiler installed on the remote host.
+Each results table also shows the worker's runtime version next to its name. The corresponding
+JSON field is `runtime_version`. The full Git revision remains in the build details.
 
 Linux snapshots include CPU topology and affinity, RAM, OS, kernel, glibc, NUMA, governor,
 resource limits, cgroup v2 settings where visible and network interfaces. The probe reads driver,

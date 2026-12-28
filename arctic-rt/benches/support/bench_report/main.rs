@@ -62,6 +62,7 @@ struct Interval {
 struct Row {
     parameter: Option<u64>,
     runtime: String,
+    version: Option<String>,
     value: f64,
     cells: Vec<String>,
     link: Option<String>,
@@ -175,7 +176,16 @@ fn criterion(sections: &mut Sections, home: &Path, path: &Path) -> Result<bool> 
         return Ok(false);
     }
 
-    let estimates: Estimates = read(&dir.join("estimates.json"))?;
+    let estimates_path = dir.join("estimates.json");
+    let estimates: Estimates = read(&estimates_path)?;
+    let version_path = dir.join("runtime-version.txt");
+    let modified = estimates_path.metadata()?.modified()?;
+
+    let version = fs::metadata(&version_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .filter(|time| *time >= modified)
+        .and_then(|_| fs::read_to_string(&version_path).ok());
 
     // Criterion's typical estimate is the regression slope, or mean for flat sampling.
     let estimate = estimates.slope.unwrap_or(estimates.mean);
@@ -199,6 +209,7 @@ fn criterion(sections: &mut Sections, home: &Path, path: &Path) -> Result<bool> 
         Row {
             parameter: None,
             runtime,
+            version,
             value: ns,
             link,
             cells: vec![
@@ -275,6 +286,7 @@ fn custom(sections: &mut Sections, batch: Batch) -> bool {
             Row {
                 parameter: None,
                 runtime: runtime.into(),
+                version: batch.runtime_version.clone(),
                 value,
                 cells,
                 link: None,
@@ -350,7 +362,12 @@ fn render_card(title: &str, card: &mut Card) -> Result<Value> {
     let rows: Vec<_> = card
         .rows
         .iter()
-        .map(|r| json!({"name":r.runtime,"cells":r.cells,"link":r.link,"parameter":r.parameter}))
+        .map(|r| {
+            json!({
+                "name": r.runtime, "version": r.version.as_deref().unwrap_or("—"),
+                "cells": r.cells, "link": r.link, "parameter": r.parameter,
+            })
+        })
         .collect();
 
     let accuracy = card.kind == Kind::Accuracy;
@@ -416,6 +433,7 @@ fn profile_summary(sections: &Sections) -> Value {
 
         json!({
             "name":name, "control":control,
+            "version": results::runtime_version(&name.to_ascii_lowercase()).unwrap_or("—"),
             "matched_ring":sq.map(|_| format!("{SQ_ENTRIES} / {EXPECTED_CQ_ENTRIES}")),
             "default_ring":sq.map(|n| format!("{n} / {}", 2*n)),
             "matched_interval":matched_interval, "default_interval":default_interval,

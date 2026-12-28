@@ -87,10 +87,10 @@
     </div>
     <div class="table">
       <table>
-        <thead><tr><th>Runtime / JSON</th>{{ for title in section.titles }}<th>{title}</th>{{ endfor }}</tr></thead>
+        <thead><tr><th>Runtime / JSON</th><th>Version</th>{{ for title in section.titles }}<th>{title}</th>{{ endfor }}</tr></thead>
         <tbody>
         {{ for row in section.rows }}
-          <tr><th><a href="{row.file}">{row.runtime}</a></th>
+          <tr><th><a href="{row.file}">{row.runtime}</a></th><td>{row.version}</td>
             {{ if row.error }}<td class="error" colspan="4">{row.error}</td>
             {{ else }}{{ for cell in row.values }}<td>{cell}</td>{{ endfor }}{{ endif }}
           </tr>

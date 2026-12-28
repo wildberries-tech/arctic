@@ -165,6 +165,7 @@ fn main() -> Result<()> {
             "run": scenario,
             "run_number": plan.run + 1,
             "runtime": plan.runtime,
+            "runtime_version": environment.runtime_version(plan.runtime),
             "proxy_profile": plan.profile,
             "driver_parameters": plan.driver.params,
         });

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Result;
-use net_benches::{ARCTIC_BACKLOG, SOCKET_TIMEOUT_SECS, TCP_BUFFER_BYTES};
+use net_benches::{ARCTIC_BACKLOG, Runtime, SOCKET_TIMEOUT_SECS, TCP_BUFFER_BYTES};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -108,6 +108,24 @@ impl Environment {
         }
 
         env
+    }
+
+    pub fn runtime_version(&self, runtime: Runtime) -> Option<&str> {
+        let package = match runtime {
+            Runtime::Arctic => "arctic-rt",
+            Runtime::Tokio => "tokio",
+            Runtime::TokioUring => "tokio-uring",
+            Runtime::Monoio => "monoio",
+            Runtime::Glommio => "glommio",
+            Runtime::Compio => "compio",
+            Runtime::Smol => "smol",
+        };
+
+        // The full build label also includes the git revision for git dependencies.
+        self.build
+            .get(&format!("Runtime · {package}"))?
+            .split_whitespace()
+            .next()
     }
 
     pub fn measurement(&self, plan: &Plan<'_>, scenario: &Scenario) -> Value {

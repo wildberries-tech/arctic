@@ -1,3 +1,4 @@
+mod artifacts;
 mod profile;
 mod runtimes;
 pub mod tcp;

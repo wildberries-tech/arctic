@@ -1,9 +1,14 @@
+use std::fs;
 use std::future::Future;
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+use criterion::measurement::WallTime;
+use criterion::{BenchmarkGroup, BenchmarkId, Criterion, Throughput};
+
+use super::artifacts::{criterion_home, runtime_version};
 use super::{Arctic, BenchRuntime, Compio, Profile, StartGate, Tokio};
-use criterion::{BenchmarkGroup, BenchmarkId, Criterion, Throughput, measurement::WallTime};
 
 const SIZES: &[usize] = &[64, 1024, 16 * 1024];
 const CONNECTIONS: &[usize] = &[1, 32, 256];
@@ -126,37 +131,64 @@ fn pairs(count: usize) -> Vec<(TcpStream, TcpStream)> {
 pub fn bench(c: &mut Criterion) {
     let profile = Profile::from_env();
     let mut group = c.benchmark_group(format!("tcp_echo/{}", profile.name()));
+    let output = criterion_home().join(format!("tcp_echo_{}", profile.name()));
     let names =
         std::env::var("RUNTIME_BENCH_RUNTIMES").unwrap_or_else(|_| "arctic,compio,tokio".into());
     let mut seen = std::collections::HashSet::new();
     for name in names.split(',').map(str::trim) {
         assert!(seen.insert(name), "duplicate runtime: {name}");
         match name {
-            "arctic" => tcp_benches(&mut group, &Arctic::new(profile)),
-            "compio" => tcp_benches(&mut group, &Compio::new(profile)),
-            "tokio" => tcp_benches(&mut group, &Tokio::new(profile)),
+            "arctic" => tcp_benches(&mut group, &Arctic::new(profile), &output),
+            "compio" => tcp_benches(&mut group, &Compio::new(profile), &output),
+            "tokio" => tcp_benches(&mut group, &Tokio::new(profile), &output),
             _ => panic!("unknown runtime {name:?}; expected arctic,compio,tokio"),
         }
     }
     group.finish();
 }
 
-fn tcp_benches<R: BenchRuntime>(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &R) {
+fn tcp_benches<R: BenchRuntime>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    runtime: &R,
+    output: &Path,
+) {
+    let version = runtime_version(R::NAME).unwrap_or("—");
+
     for &size in SIZES {
         for &connections in CONNECTIONS {
+            let parameter = format!("{size}B_{connections}conn");
+            let dir = output.join(R::NAME).join(&parameter).join("new");
+
+            let modified = || {
+                fs::metadata(dir.join("estimates.json"))
+                    .ok()?
+                    .modified()
+                    .ok()
+            };
+
+            let previous = modified();
             // Elements are complete request/echo round trips, not syscalls.
             group.throughput(Throughput::Elements(connections as u64 * ROUNDS));
-            group.bench_function(
-                BenchmarkId::new(R::NAME, format!("{size}B_{connections}conn")),
-                |b| {
-                    b.iter_custom(|iters| {
-                        // Connections are established outside both the timer and the
-                        // async executor. Both endpoints then run on the tested runtime.
-                        let sockets = pairs(connections);
-                        runtime.block_on(echo::<R>(sockets, size, iters))
-                    })
-                },
-            );
+
+            group.bench_function(BenchmarkId::new(R::NAME, parameter), |b| {
+                b.iter_custom(|iters| {
+                    // Connections are established outside both the timer and the
+                    // async executor. Both endpoints then run on the tested runtime.
+                    let sockets = pairs(connections);
+                    runtime.block_on(echo::<R>(sockets, size, iters))
+                })
+            });
+
+            // Criterion filters can skip individual cases. Never relabel cached estimates.
+            let updated = modified();
+
+            if updated.is_some() && updated != previous {
+                let path = dir.join("runtime-version.txt");
+
+                if let Err(error) = fs::write(&path, version) {
+                    eprintln!("{}: {error}", path.display());
+                }
+            }
         }
     }
 }

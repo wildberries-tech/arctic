@@ -120,6 +120,7 @@ pub fn save(name: &str) {
         suite: env!("CARGO_CRATE_NAME").into(),
         profile: crate::profile::Profile::from_env().name().into(),
         runtime: name.into(),
+        runtime_version: results::runtime_version(name).map(str::to_owned),
         results: ROWS.with(RefCell::take),
     };
 

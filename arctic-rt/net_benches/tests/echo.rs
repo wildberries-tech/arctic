@@ -179,6 +179,14 @@ exec sh -c "$1"
         let machines = &context["machines"];
         let server = &machines["server"];
 
+        let version = report["runtime_version"]
+            .as_str()
+            .context("missing runtime version")?;
+
+        let name = report["runtime"].as_str().context("missing runtime")?;
+        let label = format!(">{name}</a></th><td>{version}</td>");
+        assert!(html.contains(&label));
+
         let rustc = context["build"]["rustc"]
             .as_str()
             .context("missing rustc")?;

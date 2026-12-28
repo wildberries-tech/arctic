@@ -95,7 +95,11 @@ cargo bench -p arctic-rt --bench bench_report
 `RUNTIME_BENCH_PROFILE` selects the settings for a measurement run. Setting it
 only on `bench_report` does not create new results or filter existing ones.
 
-The settings table describes the current builders, not historical metadata.
+The settings table describes the current builders and versions from the workspace `Cargo.lock`
+embedded when compiling the report. Measurement tables use the version saved by the benchmark
+itself. The custom suites store `runtime_version` in each JSON batch. Criterion TCP echo writes
+`runtime-version.txt` next to the updated estimates without changing benchmark IDs. A dash in
+the measurement version column means that the version was not recorded, for example in older runs.
 After updating drivers, verify the main ring sizes and flags for each profile
 with `strace -f -e io_uring_setup`. Use a separate results directory for traced
 runs so their timings do not replace the measurements used for comparison.
