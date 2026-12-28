@@ -130,10 +130,14 @@ pub struct TcpProxy {
 }
 
 #[derive(Debug, Serialize)]
-#[serde(tag = "scenario", rename_all = "snake_case")]
+#[serde(tag = "scenario")]
 pub enum Scenario {
-    TcpEcho(TcpEcho),
-    TcpProxy(TcpProxy),
+    #[serde(rename = "tcp_echo")]
+    Echo(TcpEcho),
+    #[serde(rename = "tcp_streaming")]
+    Streaming(TcpEcho),
+    #[serde(rename = "tcp_proxy")]
+    Proxy(TcpProxy),
 }
 
 fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Error> {
@@ -141,6 +145,7 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
     #[serde(deny_unknown_fields)]
     struct Sections {
         tcp_echo: Option<TcpEcho>,
+        tcp_streaming: Option<TcpEcho>,
         tcp_proxy: Option<TcpProxy>,
     }
 
@@ -148,11 +153,15 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
     let mut runs = Vec::new();
 
     if let Some(echo) = sections.tcp_echo.filter(|s| s.enabled) {
-        runs.push(Scenario::TcpEcho(echo));
+        runs.push(Scenario::Echo(echo));
+    }
+
+    if let Some(streaming) = sections.tcp_streaming.filter(|s| s.enabled) {
+        runs.push(Scenario::Streaming(streaming));
     }
 
     if let Some(proxy) = sections.tcp_proxy.filter(|s| s.enabled) {
-        runs.push(Scenario::TcpProxy(proxy));
+        runs.push(Scenario::Proxy(proxy));
     }
 
     Ok(runs)
@@ -208,13 +217,13 @@ impl Config {
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
         let (port, connections, requests_per_connection, runtimes) = match scenario {
-            Scenario::TcpEcho(s) => (
+            Scenario::Echo(s) | Scenario::Streaming(s) => (
                 s.port,
                 s.connections,
                 s.requests_per_connection,
                 &s.runtimes,
             ),
-            Scenario::TcpProxy(s) => (
+            Scenario::Proxy(s) => (
                 s.port,
                 s.connections,
                 s.requests_per_connection,
@@ -268,6 +277,7 @@ impl Config {
                     connections,
                     payload_bytes: size,
                     requests_per_connection,
+                    streaming_echo: matches!(scenario, Scenario::Streaming(_)),
                     traffic,
                 };
 
@@ -288,7 +298,7 @@ impl Config {
         };
 
         match scenario {
-            Scenario::TcpEcho(echo) => {
+            Scenario::Echo(echo) | Scenario::Streaming(echo) => {
                 validate_list(&echo.payload_bytes, "payload size")?;
 
                 for &size in &echo.payload_bytes {
@@ -299,7 +309,7 @@ impl Config {
                     add(size, None);
                 }
             }
-            Scenario::TcpProxy(proxy) => {
+            Scenario::Proxy(proxy) => {
                 let machine = self
                     .machines
                     .upstream
@@ -347,16 +357,20 @@ mod tests {
 
     const EXAMPLE: &str = include_str!("../example.toml");
 
-    #[test]
-    fn echo_only_needs_two_roles() {
+    #[test_case("tcp_echo", "tcp_streaming"; "request response")]
+    #[test_case("tcp_streaming", "tcp_echo"; "continuous stream")]
+    fn direct_workloads_only_need_two_roles(active: &str, disabled: &str) {
         let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
         input["scenarios"]["tcp_proxy"]["enabled"] = false.into();
+        input["scenarios"][disabled]["enabled"] = false.into();
         let mut config: Config = input.try_into().expect("valid echo config");
         config.machines.upstream = None;
 
         let plans = config.plans().expect("valid two-machine plan");
         assert_eq!(plans.len(), 21);
         assert_eq!(plans[0].services.len(), 1);
+        let is_streaming = active == "tcp_streaming";
+        assert_eq!(plans[0].driver.params["streaming_echo"], is_streaming);
     }
 
     #[test]
@@ -370,10 +384,10 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 56);
+        assert_eq!(plans.len(), 77);
         let echo = &plans[0];
 
-        for plan in &plans[21..] {
+        for plan in &plans[42..] {
             let backend = &plan.services[0];
             let proxy = &plan.services[1];
             assert_eq!(backend.role, Role::Upstream);

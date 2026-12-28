@@ -14,7 +14,7 @@
   </header>
   {{ for section in sections }}
   <section>
-    <h2>Run {section.number} · {{ if section.profile }}TCP proxy / {section.profile}{{ else }}TCP echo{{ endif }} · {section.size}</h2>
+    <h2>Run {section.number} · {{ if section.profile }}TCP proxy / {section.profile}{{ else }}{{ if section.streaming_echo }}TCP streaming{{ else }}TCP echo{{ endif }}{{ endif }} · {section.size}</h2>
     <p>loadgen → server{{ if section.profile }} → upstream{{ endif }} · {section.run.connections} connections × {section.run.requests_per_connection} {{ if section.streaming }}chunks per active direction{{ else }}requests{{ endif }}</p>
     {{ if section.slow }}<p>Receiver delay per chunk: {section.run.slow_read_us} µs</p>{{ endif }}
     <div class="charts">

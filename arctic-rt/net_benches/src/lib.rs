@@ -87,6 +87,8 @@ pub struct EchoLoad {
     pub connections: usize,
     pub requests_per_connection: u32,
     pub payload_bytes: usize,
+    #[serde(default)]
+    pub streaming_echo: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub traffic: Option<Traffic>,
 }

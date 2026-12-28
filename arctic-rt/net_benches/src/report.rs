@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tinytemplate::TinyTemplate;
 
-use crate::scenario::{Config, Plan};
+use crate::scenario::{Config, Plan, Scenario};
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -156,7 +156,9 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
     for group in groups {
         let (plan, _) = group[0];
-        let is_streaming = plan.profile.is_some_and(ProxyProfile::is_streaming);
+        let is_streaming_echo = matches!(config.runs[plan.run], Scenario::Streaming(_));
+        let is_streaming =
+            is_streaming_echo || plan.profile.is_some_and(ProxyProfile::is_streaming);
 
         let is_slow = matches!(
             plan.profile,
@@ -207,6 +209,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
         sections.push(json!({
             "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
+            "streaming_echo": is_streaming_echo,
             "plots": plots, "rows": data, "titles": titles,
         }));
     }
@@ -231,6 +234,7 @@ mod tests {
             input["scenarios"][name]["runtimes"] = vec!["tokio"].into();
         }
 
+        input["scenarios"]["tcp_streaming"]["enabled"] = false.into();
         input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
         input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
         let config: Config = input.try_into()?;

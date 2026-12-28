@@ -34,10 +34,11 @@ only when the proxy scenario is enabled. The section name assigns the role.
 - `ip` is the data-plane address, independent of SSH. For TCP echo the server binds this address
   and the load generator connects to it directly. Allow the configured TCP port between machines.
   Use a private test network: the echo service does not authenticate clients.
-- Configure workloads independently in `[scenarios.tcp_echo]` and `[scenarios.tcp_proxy]`.
+- Configure workloads independently in `[scenarios.tcp_echo]`, `[scenarios.tcp_streaming]`
+  and `[scenarios.tcp_proxy]`.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
-  At least one scenario must be enabled. The example runs echo first and then proxy, producing
-  56 measurements in one report. The runner validates the configuration before building.
+  At least one scenario must be enabled. The example runs echo, streaming and proxy in that order,
+  producing 77 measurements in one report. The runner validates the configuration before building.
 - Remote hosts need a POSIX-compatible login shell, standard Linux utilities
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
   for Arctic, Tokio Uring, Monoio, Glommio and Compio. Ensure file descriptor and thread limits
@@ -68,6 +69,18 @@ uses one thread per connection with one outstanding request at a time. It verifi
 Connection and thread setup are outside the timed interval. Throughput includes verification and
 counts payload in one direction. Mean and maximum RTT measure the time from the start of the write
 to the complete read, before verification, using the generator's clock.
+
+## TCP streaming comparison
+
+`[scenarios.tcp_streaming]` uses the same two machines, server and settings as TCP echo. The
+load generator starts a writer and a reader per connection before timing begins. The writer sends
+`requests_per_connection` consecutive blocks of `payload_bytes` bytes without waiting for replies.
+Only TCP backpressure limits outstanding data. The reader concurrently verifies the echoed blocks
+in order. After the last write, the generator closes the write half and drains the echo to EOF.
+
+The report shows elapsed time, upload and download MiB/s, and the sum of both directions. The two
+rates are equal because every byte is echoed over the same measured interval. Unlike the full-duplex
+proxy profile, the server sends no independent data. There is no per-request RTT measurement.
 
 ## Three-machine TCP proxy comparison
 
@@ -102,6 +115,6 @@ from the byte counts. An inactive direction contributes zero bytes.
 
 ## Local checks
 
-Run `cargo test --features workers` on Linux to exercise 21 echo and 35 proxy measurements.
+Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming and 35 proxy measurements.
 The integration test substitutes native binaries and local pipes for the cross-build and SSH
 transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.

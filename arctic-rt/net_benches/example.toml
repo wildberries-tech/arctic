@@ -20,6 +20,14 @@ requests_per_connection = 10000
 payload_bytes = [4096, 8192, 16384]
 runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
 
+[scenarios.tcp_streaming]
+enabled = true
+port = 9000
+connections = 8
+requests_per_connection = 10000
+payload_bytes = [4096, 8192, 16384]
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+
 [scenarios.tcp_proxy]
 enabled = true
 port = 9000

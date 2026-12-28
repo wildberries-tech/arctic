@@ -21,6 +21,20 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn wait_for_start(ready: mpsc::Sender<mpsc::Sender<()>>) -> Result<()> {
+    let (start, signal) = mpsc::channel();
+    ready.send(start)?;
+    drop(ready);
+    signal.recv()?;
+    Ok(())
+}
+
+fn mark_chunk(data: &mut [u8], seq: u32) {
+    let bytes = seq.to_le_bytes();
+    let len = bytes.len().min(data.len());
+    data[..len].copy_from_slice(&bytes[..len]);
+}
+
 fn run(load: EchoLoad) -> Result<Value> {
     ensure!(load.payload_bytes > 0, "empty payload");
     let mut streams = Vec::with_capacity(load.connections);
@@ -40,7 +54,7 @@ fn run(load: EchoLoad) -> Result<Value> {
         }
     }
 
-    let streaming = load.traffic.filter(|t| t.profile.is_streaming());
+    let proxy_stream = load.traffic.filter(|t| t.profile.is_streaming());
     let (ready, waiting) = mpsc::channel();
     let mut total = Duration::ZERO;
     let mut max = Duration::ZERO;
@@ -49,10 +63,30 @@ fn run(load: EchoLoad) -> Result<Value> {
         let mut workers = Vec::with_capacity(load.connections);
 
         for (id, mut stream) in streams.into_iter().enumerate() {
+            if load.streaming_echo {
+                let mut writer = stream.try_clone()?;
+                let ready = ready.clone();
+
+                let sender = Builder::new().spawn_scoped(scope, move || -> Result<_> {
+                    let mut chunk = vec![id as u8; load.payload_bytes];
+                    wait_for_start(ready)?;
+
+                    for seq in 0..load.requests_per_connection {
+                        mark_chunk(&mut chunk, seq);
+                        writer.write_all(&chunk)?;
+                    }
+
+                    writer.shutdown(Shutdown::Write)?;
+                    Ok((Duration::ZERO, Duration::ZERO, Instant::now()))
+                })?;
+
+                workers.push(sender);
+            }
+
             let ready = ready.clone();
 
             let worker = Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                let size = if streaming.is_some() {
+                let size = if proxy_stream.is_some() {
                     0
                 } else {
                     load.payload_bytes
@@ -62,12 +96,23 @@ fn run(load: EchoLoad) -> Result<Value> {
                 let mut reply = vec![0; size];
                 let mut total = Duration::ZERO;
                 let mut max = Duration::ZERO;
-                let (start, signal) = mpsc::channel();
-                ready.send(start)?;
-                drop(ready);
-                signal.recv()?;
+                wait_for_start(ready)?;
 
-                if let Some(traffic) = streaming {
+                if load.streaming_echo {
+                    for seq in 0..load.requests_per_connection {
+                        mark_chunk(&mut request, seq);
+                        stream.read_exact(&mut reply)?;
+                        ensure!(
+                            reply == request,
+                            "bad stream on connection {id}, chunk {seq}"
+                        );
+                    }
+
+                    ensure!(stream.read(&mut [0])? == 0, "trailing stream data");
+                    return Ok((total, max, Instant::now()));
+                }
+
+                if let Some(traffic) = proxy_stream {
                     traffic.client(&stream)?;
                     return Ok((total, max, Instant::now()));
                 }
@@ -127,10 +172,12 @@ fn run(load: EchoLoad) -> Result<Value> {
     let count = load.connections as u64 * u64::from(load.requests_per_connection);
     let seconds = elapsed.as_secs_f64();
 
-    if let Some(traffic) = streaming {
+    if load.streaming_echo || proxy_stream.is_some() {
         let bytes = count * load.payload_bytes as u64;
-        let uploaded = if traffic.has_upload() { bytes } else { 0 };
-        let downloaded = if traffic.has_download() { bytes } else { 0 };
+        let has_upload = proxy_stream.is_none_or(|t| t.has_upload());
+        let has_download = proxy_stream.is_none_or(|t| t.has_download());
+        let uploaded = if has_upload { bytes } else { 0 };
+        let downloaded = if has_download { bytes } else { 0 };
 
         return Ok(json!({
             "elapsed_s": seconds,
@@ -149,4 +196,49 @@ fn run(load: EchoLoad) -> Result<Value> {
         "mean_rtt_us": total.as_secs_f64() * 1e6 / count as f64,
         "max_rtt_us": max.as_secs_f64() * 1e6,
     }))
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use anyhow::{Result, anyhow};
+    use net_benches::EchoLoad;
+    use net_benches::traffic::configure;
+
+    use super::run;
+
+    #[test]
+    fn sends_all_chunks_before_waiting_for_echo() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+
+        let load = EchoLoad {
+            address: listener.local_addr()?,
+            connections: 1,
+            requests_per_connection: 16,
+            payload_bytes: 4096,
+            streaming_echo: true,
+            traffic: None,
+        };
+
+        // A request/response client would deadlock because the peer waits for FIN.
+        let peer = thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            configure(&stream)?;
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data)?;
+            stream.write_all(&data)?;
+            Ok(())
+        });
+
+        let metrics = run(load)?;
+        peer.join().map_err(|_| anyhow!("peer panicked"))??;
+        assert_eq!(metrics["uploaded_bytes"], 65536);
+        assert_eq!(metrics["downloaded_bytes"], 65536);
+        Ok(())
+    }
 }

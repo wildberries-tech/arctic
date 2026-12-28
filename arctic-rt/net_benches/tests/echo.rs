@@ -47,7 +47,7 @@ exec sh -c "$1"
     config["machines"]["server"]["ip"] = "127.0.0.1".into();
     config["machines"]["upstream"]["ip"] = "127.0.0.2".into();
 
-    for name in ["tcp_echo", "tcp_proxy"] {
+    for name in ["tcp_echo", "tcp_streaming", "tcp_proxy"] {
         let scenario = &mut config["scenarios"][name];
         scenario["port"] = i64::from(port).into();
         scenario["requests_per_connection"] = 10.into();
@@ -75,8 +75,9 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
-    assert_eq!(html.matches("<svg").count(), 32);
-    assert_eq!(html.matches("<section>").count(), 8);
+    assert_eq!(html.matches("<svg").count(), 44);
+    assert_eq!(html.matches("<section>").count(), 11);
+    assert_eq!(html.matches("TCP streaming").count(), 3);
     assert!(html.contains("Upload MiB/s"));
     assert!(html.contains("Receiver delay per chunk"));
 
@@ -91,6 +92,22 @@ exec sh -c "$1"
         assert_eq!(report["reports"][1]["metrics"]["accepted"], 8);
     }
 
+    for i in 0..21 {
+        let file = format!("{:03}.json", i + 22);
+        let saved = fs::read(reports.join(&file))?;
+        let report: Value = serde_json::from_slice(&saved)?;
+        let bytes = 8 * 10 * [4096, 8192, 16384][i / 7];
+        let roles = report["reports"].as_array().context("missing roles")?;
+        let metrics = &roles[0]["metrics"];
+        assert_eq!(report["run"]["scenario"], "tcp_streaming");
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[1]["metrics"]["accepted"], 8);
+        assert_eq!(metrics["uploaded_bytes"], bytes);
+        assert_eq!(metrics["downloaded_bytes"], bytes);
+        assert!(metrics.get("mean_rtt_us").is_none());
+        assert!(html.contains(&file));
+    }
+
     let bytes = 2 * 10 * 16384;
 
     let cases = [
@@ -102,7 +119,7 @@ exec sh -c "$1"
     ];
 
     for i in 0..35 {
-        let file = format!("{:03}.json", i + 22);
+        let file = format!("{:03}.json", i + 43);
         let saved = fs::read(reports.join(&file))?;
         let report: Value = serde_json::from_slice(&saved)?;
         let (profile, size, transfer) = cases[i / 7];
