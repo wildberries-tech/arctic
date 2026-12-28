@@ -173,13 +173,13 @@ impl Environment {
 
         json!({
             "suite_unix_ms": self.timestamp_ms,
-            "build": self.build_fields(plan.send_mode.is_some()),
+            "build": self.build_fields(plan.feature.is_some()),
             "machines": machines,
             "socket_settings": socket_settings(plan, scenario),
         })
     }
 
-    pub fn html(&self, is_feature: bool) -> Value {
+    pub fn html(&self, is_feature: bool, has_tcp: bool, has_udp: bool) -> Value {
         type Select = fn(&Snapshot) -> &Fields;
 
         let mut groups = Vec::new();
@@ -199,7 +199,7 @@ impl Environment {
             .collect();
 
         for (title, select) in categories {
-            if is_feature && title == "Kernel · UDP" {
+            if (!has_udp && title == "Kernel · UDP") || (!has_tcp && title == "Kernel · TCP") {
                 continue;
             }
 
@@ -248,10 +248,16 @@ pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
         "No explicit SO_RCVBUF or SO_SNDBUF override by the benchmark".into(),
     );
 
-    if scenario.is_udp() {
-        let is_echo = matches!(scenario, Scenario::UdpEcho(_));
+    if matches!(scenario, Scenario::TcpMulti(_) | Scenario::UdpMulti(_)) {
+        settings.insert("Receive buffers".into(), format!("recv uses one reusable buffer per socket. recv_multi uses provided buffers allocated on demand. Each buffer is {} B", plan.payload_bytes));
+    }
 
-        let mode = if is_echo {
+    if scenario.is_udp() {
+        let is_echo = matches!(scenario, Scenario::UdpEcho(_) | Scenario::UdpMulti(_));
+
+        let mode = if matches!(scenario, Scenario::UdpMulti(_)) {
+            "connected socket per client, consecutive ports, ordinary send"
+        } else if is_echo {
             "unconnected, one receive/send loop"
         } else {
             "connected, single flow"
@@ -294,9 +300,17 @@ pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
 
     settings.insert("loadgen".into(), client);
 
-    if plan.send_mode.is_some() {
+    if plan.feature.is_some() {
         let bytes = plan.payload_bytes;
-        settings.insert("server".into(), format!("TCP_NODELAY=1, MSG_NOSIGNAL, one reusable {bytes} B buffer per stream, no registered buffers"));
+
+        let server = match scenario {
+            Scenario::TcpMulti(_) => "TCP_NODELAY=1, ordinary send with MSG_NOSIGNAL".into(),
+            _ => format!(
+                "TCP_NODELAY=1, MSG_NOSIGNAL, one reusable {bytes} B buffer per stream, no registered buffers"
+            ),
+        };
+
+        settings.insert("server".into(), server);
 
         settings.insert(
             "Listener".into(),

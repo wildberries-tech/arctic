@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::environment::{Environment, PROBE};
 use crate::remote::Session;
 use crate::report::{Measurement, Metrics};
-use crate::scenario::{Config, Plan, Scenario, Worker};
+use crate::scenario::{Config, Feature, Plan, Scenario, Worker};
 
 fn build(plans: &[Plan<'_>]) -> Result<BTreeMap<String, PathBuf>> {
     let mut binaries = BTreeSet::from([PROBE]);
@@ -99,7 +99,7 @@ fn execute(
 
     let driver = driver.finish();
 
-    if plan.send_mode.is_some() {
+    if matches!(plan.feature, Some(Feature::Send(_))) {
         let sender = services.pop().context("missing TCP sender")?;
 
         // On success the sender exits after the last buffer release, not on SSH EOF.
@@ -161,7 +161,7 @@ fn main() -> Result<()> {
         let file = format!("{:03}.json", i + 1);
         let path = dir.join(&file);
 
-        let workload = match (plan.idle_ms, plan.send_mode) {
+        let workload = match (plan.idle_ms, plan.feature) {
             (Some(ms), _) => format!(
                 "{} idle connections for {ms} ms",
                 plan.driver.params["connections"]
@@ -192,8 +192,12 @@ fn main() -> Result<()> {
             "driver_parameters": plan.driver.params,
         });
 
-        if let Some(mode) = plan.send_mode {
-            report["send_mode"] = json!(mode);
+        if let Some(feature) = plan.feature {
+            report["operation"] = json!(feature.name());
+
+            if let Feature::Send(mode) = feature {
+                report["send_mode"] = json!(mode);
+            }
         }
 
         let result = execute(plan, scenario, &paths)
@@ -214,7 +218,7 @@ fn main() -> Result<()> {
 
                 let metrics = Metrics::read(&report["reports"], scenario)?;
 
-                if plan.send_mode.is_some() {
+                if plan.feature.is_some() {
                     report["summary"] = json!(metrics);
                 }
 
@@ -232,7 +236,11 @@ fn main() -> Result<()> {
         println!("{text}");
         let samples = report::socket_samples(&report["reports"]);
 
+        let server = &report["reports"][1]["metrics"];
+        let counters = server.get("submissions").map(|_| server.clone());
+
         measurements.push(Measurement {
+            counters,
             file,
             result,
             samples,

@@ -116,6 +116,31 @@ kernel returns ENOMEM. Unsupported operations are errors, not retries with ordin
 The kernel can still copy data, especially over loopback. Arctic does not expose per-send copy
 notifications to this benchmark, so the report compares operations, not proven zero-copy rates.
 
+## Arctic io_uring features · multishot
+
+Enable any of the following sections in `example.toml` to add paired measurements to
+`io-uring.html`. They are disabled by default and always run on Arctic. The first row uses
+ordinary operations, the second uses multishot. No other runtime is involved.
+
+
+- `[scenarios.tcp_recv_multi]` streams `requests_per_connection` chunks per TCP connection
+  while reading and checking the echoed stream concurrently. `payload_bytes` sets both the
+  application chunk size and the receive buffer size. TCP can split or combine writes.
+- `[scenarios.udp_recv_multi]` sends `requests_per_client` datagrams per connected socket,
+  one outstanding per client. Both machines need distinct data-plane IPs and `clients`
+  consecutive UDP ports starting at `port`. Replies are checked for client, sequence and
+  payload. `timeout_ms` limits each request. There are no retries.
+
+Both echo comparisons require Linux 6.0 or newer with multishot receive and provided buffer
+rings. They compare `recv` + `send` against `recv_multi` + `send`. Linux has no corresponding
+multishot send opcode. Send bundles and zero-copy sends are different mechanisms. Both paths
+use the same ordinary send loop, including short TCP writes. The baseline reuses a buffer per
+socket. The multishot path uses provided buffers allocated on demand by Arctic, retains each
+until the echo has been sent, and rearms the request on `ENOBUFS`. The report counts those events,
+submissions and nonempty receives. These are operation counts, not syscall counts.
+An outstanding request at shutdown counts as a submission. A reduction in submissions does
+not necessarily improve end-to-end throughput.
+
 ## TCP echo comparison
 
 The following optional fields in `[scenarios.tcp_echo]` show the defaults.

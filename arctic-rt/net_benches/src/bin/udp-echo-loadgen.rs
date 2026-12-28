@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
 use net_benches::traffic::{TIMEOUT, run_loadgen, wait_for_start};
-use net_benches::{UdpLoad, sockets};
+use net_benches::{UdpLoad, client_address, sockets};
 use serde_json::{Value, json};
 
 #[derive(Debug, Default)]
@@ -36,13 +36,21 @@ fn run(load: UdpLoad) -> Result<Value> {
         let mut workers = Vec::with_capacity(load.clients);
 
         for id in 0..load.clients {
-            let socket = if load.address.is_ipv4() {
+            let socket = if let Some(local) = load.local {
+                UdpSocket::bind(client_address(local, id)?)?
+            } else if load.address.is_ipv4() {
                 UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
             } else {
                 UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?
             };
 
-            socket.connect(load.address)?;
+            let peer = if load.local.is_some() {
+                client_address(load.address, id)?
+            } else {
+                load.address
+            };
+
+            socket.connect(peer)?;
             socket.set_read_timeout(Some(timeout))?;
             socket.set_write_timeout(Some(TIMEOUT))?;
 
@@ -194,6 +202,7 @@ mod tests {
 
         let load = UdpLoad {
             address: socket.local_addr()?,
+            local: None,
             clients: 1,
             requests_per_client: 2,
             timeout_ms: 100,

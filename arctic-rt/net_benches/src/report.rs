@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tinytemplate::TinyTemplate;
 
 use crate::environment::{Environment, fields, socket_settings};
-use crate::scenario::{Config, Plan, Scenario};
+use crate::scenario::{Config, Feature, Plan, Scenario};
 
 use self::summary::Summary;
 
@@ -390,6 +390,7 @@ pub struct Measurement {
     pub file: String,
     pub result: Result<Metrics, String>,
     pub samples: Vec<Value>,
+    pub counters: Option<Value>,
 }
 
 pub fn socket_samples(reports: &Value) -> Vec<Value> {
@@ -444,7 +445,7 @@ fn format_metric(value: f64) -> String {
 }
 
 fn series(plan: &Plan<'_>) -> Result<String> {
-    if let Some(mode) = plan.send_mode {
+    if let Some(mode) = plan.feature {
         return Ok(mode.name().into());
     }
 
@@ -472,8 +473,8 @@ fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
             let name = series(plan)?;
             area.draw_text(&name, &text, (4, y + 3))?;
 
-            let fill = match plan.send_mode {
-                Some(SendMode::Send) => RGBColor(95, 112, 130),
+            let fill = match plan.feature {
+                Some(Feature::Send(SendMode::Send) | Feature::Recv) => RGBColor(95, 112, 130),
                 _ => color(plan.runtime),
             };
 
@@ -503,7 +504,7 @@ pub fn write(
     environment: &Environment,
 ) -> Result<()> {
     // Feature scenarios are appended after the runtime suite by the planner.
-    let split = plans.partition_point(|plan| plan.send_mode.is_none());
+    let split = plans.partition_point(|plan| plan.feature.is_none());
 
     let pages = [
         ("index.html", 0..split),
@@ -540,7 +541,7 @@ fn render(
     results: &[Measurement],
     environment: &Environment,
 ) -> Result<String> {
-    let is_feature = plans.first().is_some_and(|p| p.send_mode.is_some());
+    let is_feature = plans.first().is_some_and(|p| p.feature.is_some());
     let rows: Vec<_> = plans.iter().zip(results).collect();
 
     let groups = rows.chunk_by(|(a, _), (b, _)| {
@@ -566,6 +567,8 @@ fn render(
 
         let name = match scenario {
             Scenario::SendZc(_) => "TCP send vs send_zc",
+            Scenario::TcpMulti(_) => "TCP recv + send vs recv_multi + send",
+            Scenario::UdpMulti(_) => "UDP recv + send vs recv_multi + send",
             Scenario::UdpEcho(_) => "UDP echo",
             Scenario::UdpSend(_) => "UDP send",
             Scenario::UdpReceive(_) => "UDP receive",
@@ -580,8 +583,9 @@ fn render(
         };
 
         let is_abrupt = matches!(scenario, Scenario::Abrupt(_));
+        let is_send = matches!(scenario, Scenario::SendZc(_));
         let is_churn = is_abrupt || matches!(scenario, Scenario::ConnectionChurn(_));
-        let is_streaming_echo = matches!(scenario, Scenario::Streaming(_));
+        let is_streaming_echo = matches!(scenario, Scenario::Streaming(_) | Scenario::TcpMulti(_));
 
         let is_streaming =
             is_streaming_echo || plan.profile.is_some_and(ProxyProfile::is_streaming);
@@ -591,7 +595,7 @@ fn render(
             Some(ProxyProfile::SlowClient | ProxyProfile::SlowUpstream)
         );
 
-        let is_udp = matches!(scenario, Scenario::UdpEcho(_));
+        let is_udp = matches!(scenario, Scenario::UdpEcho(_) | Scenario::UdpMulti(_));
 
         let flow = match scenario {
             Scenario::UdpSend(_) => Some("server → loadgen"),
@@ -601,7 +605,7 @@ fn render(
 
         let bursts = scenario.udp_flow().and_then(|spec| spec.bursts());
 
-        let titles = if is_feature {
+        let titles = if is_send {
             [
                 "Delivered MiB/s ↑",
                 "Sender CPU ms/GiB ↓",
@@ -662,11 +666,7 @@ fn render(
         let mut plots = Vec::new();
         let mut data = Vec::new();
 
-        let chart_titles = if is_feature {
-            &titles[..2]
-        } else {
-            &titles[..]
-        };
+        let chart_titles = if is_send { &titles[..2] } else { &titles[..] };
 
         for (i, title) in chart_titles.iter().enumerate() {
             plots.push(json!({"title": title, "svg": chart(group, i)?}));
@@ -699,7 +699,7 @@ fn render(
             data.push(json!({
                 "runtime": runtime,
                 "version": environment.runtime_version(plan.runtime).unwrap_or("—"),
-                "samples": row.samples,
+                "samples": row.samples, "counters": row.counters,
                 "file": row.file,
                 "values": values,
                 "error": row.result.as_ref().err(),
@@ -735,23 +735,27 @@ fn render(
         let mut changes = Vec::new();
 
         if let [(base, a), (candidate, b)] = group
-            && base.send_mode == Some(SendMode::Send)
-            && candidate.send_mode == Some(SendMode::SendZc)
+            && let (Some(base), Some(candidate)) = (base.feature, candidate.feature)
             && let (Ok(a), Ok(b)) = (&a.result, &b.result)
         {
             let baseline = a.values();
             let current = b.values();
 
-            for (i, metric) in ["throughput", "CPU per GiB"].iter().enumerate() {
+            let mut deltas = Vec::new();
+
+            for (i, metric) in chart_titles.iter().enumerate() {
                 if baseline[i] > 0. {
                     let delta = 100. * (current[i] / baseline[i] - 1.);
-                    changes.push(format!("{metric} {delta:+.2}%"));
+                    deltas.push(format!("{metric} {delta:+.2}%"));
                 }
             }
+
+            changes.push(format!("{} relative to {}", candidate.name(), base.name()));
+            changes.extend(deltas);
         }
 
         sections.push(json!({
-            "changes": changes.join(" · "),
+            "changes": changes.join(" · "), "send": is_send, "multi": is_feature && !is_send,
             "id": id, "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),
@@ -771,9 +775,12 @@ fn render(
         table.context("All four chart metrics count. Higher is better for ↑ and lower is better for ↓. Each payload size and proxy profile is scored separately.")
     });
 
+    let has_udp = plans.iter().any(|p| config.runs[p.run].is_udp());
+    let has_tcp = plans.iter().any(|p| !config.runs[p.run].is_udp());
+
     let context = json!({
         "feature": is_feature,
-        "environment": environment.html(is_feature), "sections": sections, "css": include_str!("style.css"),
+        "environment": environment.html(is_feature, has_tcp, has_udp), "sections": sections, "css": include_str!("style.css"),
         "summary_css": summary::CSS,
         "summary": summary,
     });
@@ -847,11 +854,13 @@ mod tests {
         let results = [
             Measurement {
                 file: "001.json".into(),
+                counters: None,
                 samples: Vec::new(),
                 result: Err("<failed>".into()),
             },
             Measurement {
                 file: "002.json".into(),
+                counters: None,
                 samples: Vec::new(),
                 result: Ok(Metrics::Exchange {
                     requests_per_s: 1234.,

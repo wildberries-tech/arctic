@@ -113,6 +113,8 @@ pub struct UdpServer {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct UdpLoad {
     pub address: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<SocketAddr>,
     pub clients: usize,
     pub requests_per_client: u32,
     pub payload_bytes: usize,
@@ -222,6 +224,31 @@ pub struct SendLoad {
     pub bytes_per_connection: usize,
     pub payload_bytes: usize,
     pub mode: SendMode,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiWork {
+    Tcp,
+    Udp { peer: SocketAddr, clients: usize },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MultiServer {
+    pub address: SocketAddr,
+    pub work: MultiWork,
+    pub is_multi: bool,
+    pub payload_bytes: usize,
+}
+
+pub fn client_address(mut address: SocketAddr, index: usize) -> Result<SocketAddr> {
+    let port = address
+        .port()
+        .checked_add(u16::try_from(index)?)
+        .context("UDP port range overflow")?;
+
+    address.set_port(port);
+    Ok(address)
 }
 
 pub const SOCKET_TIMEOUT_SECS: u64 = 10;

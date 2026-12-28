@@ -10,7 +10,7 @@
   <header>
     {{ if feature }}
     <h1>Arctic · io_uring features</h1>
-    <p>TCP sends on Arctic only. One operation per stream at a time. Send_zc waits for the kernel to release the buffer. The kernel may still copy data, especially on loopback. Copy fallback is not measured.</p>
+    <p>Arctic only. Each pair changes one operation. Percentages show the change from the first row.</p>
     {{ else }}<h1>Network · runtime comparison</h1>{{ endif }}
     <p>Matched profile · single-threaded executors · suite start {environment.timestamp} ms since Unix epoch</p>
     <p>↑ Higher is better · ↓ Lower is better · Each chart starts at zero and scales independently.</p>
@@ -46,9 +46,10 @@
   <section{{ if section.id }} id="{section.id}"{{ endif }}>
     {{ if summary }}<a href="#summary">Scenario scores ↑</a>{{ endif }}
     <h2>Run {section.number} · {section.name}{{ if section.profile }} / {section.profile}{{ endif }} · {section.size}</h2>
-    {{ if feature }}
+    {{ if section.send }}
+    <p>One send per stream at a time. send_zc waits for buffer release. The kernel may still copy data, especially on loopback. Copy fallback is not measured.</p>
     <p>server → loadgen · {section.run.connections} streams × {section.run.bytes_per_connection} bytes · receiver verifies all bytes</p>
-    {{ if section.changes }}<p><strong>send_zc relative to send</strong> · {section.changes}</p>{{ endif }}
+
     {{ else }}
     {{ if section.flow }}
     <p>{section.flow} · {section.run.datagrams} datagrams · {section.run.drain_ms} ms drain · no acknowledgements</p>
@@ -71,6 +72,10 @@
     {{ endif }}
     {{ endif }}
     {{ endif }}
+    {{ if section.multi }}
+    <p>Only receive changes. Both modes echo with ordinary send. A depleted buffer group ends the multishot request and triggers a new submission.</p>
+    {{ endif }}
+    {{ if section.changes }}<p><strong>{section.changes}</strong></p>{{ endif }}
     {{ if section.slow }}<p>Receiver delay per chunk: {section.run.slow_read_us} µs</p>{{ endif }}
     <details class="context">
       <summary>{section.protocol} socket settings and startup samples</summary>
@@ -90,6 +95,15 @@
         </tbody>
       </table></div>
     </details>
+    {{ if section.multi }}
+    <div class="table"><table>
+      <thead><tr><th>Operation</th><th>Submissions</th><th>Successful receives</th><th>ENOBUFS</th></tr></thead>
+      <tbody>{{ for row in section.rows }}{{ if row.counters }}
+        <tr><th>{row.runtime}</th><td>{row.counters.submissions}</td><td>{row.counters.results}</td><td>{row.counters.buffer_exhaustions}</td></tr>
+      {{ endif }}{{ endfor }}</tbody>
+    </table></div>
+    <p>Counts exclude sends. Submissions include outstanding requests at shutdown.</p>
+    {{ endif }}
     <div class="charts">
       {{ for plot in section.plots }}
       <figure><figcaption>{plot.title}</figcaption>{plot.svg | unescaped}</figure>

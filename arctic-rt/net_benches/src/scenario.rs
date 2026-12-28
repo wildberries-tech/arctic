@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use net_benches::{
-    Burst, ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, SendLoad, SendMode,
-    TcpServer, Traffic, UdpFlow, UdpFlowServer, UdpLoad, UdpServer, Upstream,
+    Burst, ChurnLoad, EchoLoad, HalfClose, IdleLoad, MultiServer, MultiWork, ProxyProfile, Runtime,
+    SendLoad, SendMode, TcpServer, Traffic, UdpFlow, UdpFlowServer, UdpLoad, UdpServer, Upstream,
+    client_address,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -235,6 +236,31 @@ pub struct SendZc {
     payload_bytes: Vec<usize>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpMulti {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    connections: usize,
+    requests_per_connection: u32,
+    #[serde(deserialize_with = "sizes")]
+    payload_bytes: Vec<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpMulti {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    clients: usize,
+    requests_per_client: u32,
+    timeout_ms: u64,
+    #[serde(deserialize_with = "sizes")]
+    payload_bytes: Vec<usize>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "scenario")]
 pub enum Scenario {
@@ -262,11 +288,15 @@ pub enum Scenario {
     UdpBurst(UdpStream),
     #[serde(rename = "send_zc")]
     SendZc(SendZc),
+    #[serde(rename = "tcp_recv_multi")]
+    TcpMulti(TcpMulti),
+    #[serde(rename = "udp_recv_multi")]
+    UdpMulti(UdpMulti),
 }
 
 impl Scenario {
     pub fn is_udp(&self) -> bool {
-        matches!(self, Self::UdpEcho(_)) || self.udp_flow().is_some()
+        matches!(self, Self::UdpEcho(_) | Self::UdpMulti(_)) || self.udp_flow().is_some()
     }
 
     pub fn udp_flow(&self) -> Option<&UdpStream> {
@@ -293,6 +323,8 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         udp_receive: Option<UdpStream>,
         udp_burst: Option<UdpStream>,
         send_zc: Option<SendZc>,
+        tcp_recv_multi: Option<TcpMulti>,
+        udp_recv_multi: Option<UdpMulti>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -346,6 +378,14 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         runs.push(Scenario::SendZc(spec));
     }
 
+    if let Some(spec) = sections.tcp_recv_multi.filter(|s| s.enabled) {
+        runs.push(Scenario::TcpMulti(spec));
+    }
+
+    if let Some(spec) = sections.udp_recv_multi.filter(|s| s.enabled) {
+        runs.push(Scenario::UdpMulti(spec));
+    }
+
     Ok(runs)
 }
 
@@ -357,11 +397,28 @@ pub struct Worker<'a> {
     pub params: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    Send(SendMode),
+    Recv,
+    RecvMulti,
+}
+
+impl Feature {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Send(mode) => mode.name(),
+            Self::Recv => "recv",
+            Self::RecvMulti => "recv_multi",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Plan<'a> {
     pub run: usize,
     pub runtime: Runtime,
-    pub send_mode: Option<SendMode>,
+    pub feature: Option<Feature>,
     pub payload_bytes: usize,
     pub profile: Option<ProxyProfile>,
     pub half_close: Option<HalfClose>,
@@ -439,7 +496,7 @@ impl Config {
                 plans.push(Plan {
                     run,
                     runtime: Runtime::Arctic,
-                    send_mode: Some(mode),
+                    feature: Some(Feature::Send(mode)),
                     payload_bytes,
                     profile: None,
                     half_close: None,
@@ -454,6 +511,140 @@ impl Config {
                         role: Role::Loadgen,
                         machine: &self.machines.loadgen,
                         binary: "tcp-send-loadgen",
+                        params,
+                    },
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn expand_multi<'a>(
+        &'a self,
+        run: usize,
+        scenario: &Scenario,
+        plans: &mut Vec<Plan<'a>>,
+    ) -> Result<()> {
+        let (port, clients, iterations, sizes, work) = match scenario {
+            Scenario::TcpMulti(s) => (
+                s.port,
+                s.connections,
+                s.requests_per_connection,
+                s.payload_bytes.as_slice(),
+                MultiWork::Tcp,
+            ),
+            Scenario::UdpMulti(s) => {
+                ensure!((1..=60000).contains(&s.timeout_ms), "invalid UDP timeout");
+                let peer = self.machines.loadgen.endpoint(s.port, Role::Loadgen)?;
+
+                let work = MultiWork::Udp {
+                    peer,
+                    clients: s.clients,
+                };
+
+                (
+                    s.port,
+                    s.clients,
+                    s.requests_per_client,
+                    s.payload_bytes.as_slice(),
+                    work,
+                )
+            }
+            _ => anyhow::bail!("expected multishot comparison"),
+        };
+
+        ensure!(
+            (1..=1024).contains(&clients) && iterations > 0,
+            "invalid multishot workload"
+        );
+
+        let address = self.machines.server.endpoint(port, Role::Server)?;
+        validate_list(sizes, "multishot payload size")?;
+
+        for &payload_bytes in sizes {
+            for is_multi in [false, true] {
+                let (binary, params) = match work {
+                    MultiWork::Tcp => {
+                        ensure!(
+                            (1..=1048576).contains(&payload_bytes),
+                            "invalid TCP chunk size"
+                        );
+
+                        (
+                            "tcp-echo-loadgen",
+                            json!(EchoLoad {
+                                address,
+                                connections: clients,
+                                requests_per_connection: iterations,
+                                payload_bytes,
+                                streaming_echo: true,
+                                traffic: None,
+                            }),
+                        )
+                    }
+                    MultiWork::Udp { peer, .. } => {
+                        ensure!(
+                            (8..=65507).contains(&payload_bytes),
+                            "invalid UDP payload size"
+                        );
+
+                        ensure!(
+                            address != peer && address.is_ipv4() == peer.is_ipv4(),
+                            "invalid UDP peers"
+                        );
+
+                        client_address(address, clients - 1)?;
+
+                        let Scenario::UdpMulti(spec) = scenario else {
+                            anyhow::bail!("missing UDP settings")
+                        };
+
+                        (
+                            "udp-echo-loadgen",
+                            json!(UdpLoad {
+                                address,
+                                local: Some(peer),
+                                clients,
+                                requests_per_client: iterations,
+                                timeout_ms: spec.timeout_ms,
+                                payload_bytes,
+                            }),
+                        )
+                    }
+                };
+
+                let feature = if is_multi {
+                    Feature::RecvMulti
+                } else {
+                    Feature::Recv
+                };
+
+                let server = MultiServer {
+                    address,
+                    work,
+                    is_multi,
+                    payload_bytes,
+                };
+
+                plans.push(Plan {
+                    run,
+                    runtime: Runtime::Arctic,
+                    feature: Some(feature),
+                    payload_bytes,
+                    profile: None,
+                    half_close: None,
+                    idle_ms: None,
+                    services: vec![Worker {
+                        role: Role::Server,
+                        machine: &self.machines.server,
+                        binary: "multishot-server",
+                        params: json!(server),
+                    }],
+                    driver: Worker {
+                        role: Role::Loadgen,
+                        machine: &self.machines.loadgen,
+                        binary,
                         params,
                     },
                 });
@@ -555,7 +746,7 @@ impl Config {
                 };
 
                 plans.push(Plan {
-                    send_mode: None,
+                    feature: None,
                     run,
                     runtime,
                     payload_bytes,
@@ -605,6 +796,7 @@ impl Config {
 
             let load = UdpLoad {
                 address,
+                local: None,
                 clients: spec.clients,
                 requests_per_client: spec.requests_per_client,
                 timeout_ms: spec.timeout_ms,
@@ -619,7 +811,7 @@ impl Config {
                 };
 
                 plans.push(Plan {
-                    send_mode: None,
+                    feature: None,
                     run,
                     runtime,
                     payload_bytes,
@@ -654,6 +846,9 @@ impl Config {
         let (port, connections, iterations, runtimes) = match scenario {
             Scenario::UdpSend(spec) | Scenario::UdpReceive(spec) | Scenario::UdpBurst(spec) => {
                 return self.expand_flow(run, spec, scenario, plans);
+            }
+            Scenario::TcpMulti(_) | Scenario::UdpMulti(_) => {
+                return self.expand_multi(run, scenario, plans);
             }
             Scenario::SendZc(spec) => return self.expand_send(run, spec, plans),
             Scenario::UdpEcho(spec) => return self.expand_udp(run, spec, plans),
@@ -783,7 +978,7 @@ impl Config {
                     };
 
                     plans.push(Plan {
-                        send_mode: None,
+                        feature: None,
                         run,
                         runtime,
                         payload_bytes: size,
@@ -806,6 +1001,8 @@ impl Config {
             | Scenario::UdpSend(_)
             | Scenario::UdpReceive(_)
             | Scenario::UdpBurst(_)
+            | Scenario::TcpMulti(_)
+            | Scenario::UdpMulti(_)
             | Scenario::SendZc(_) => {
                 anyhow::bail!("unexpected scenario in TCP runtime planner")
             }
@@ -939,6 +1136,18 @@ mod tests {
         assert_eq!(plans[0].services.len(), 1);
         let is_streaming = active == "tcp_streaming";
         assert_eq!(plans[0].driver.params["streaming_echo"], is_streaming);
+    }
+
+    #[test_case("tcp_recv_multi", "payload_bytes", 0; "empty TCP chunk")]
+    #[test_case("udp_recv_multi", "payload_bytes", 7; "short UDP datagram")]
+    #[test_case("udp_recv_multi", "port", 65535; "UDP port range overflow")]
+    fn invalid_multi_configuration(section: &str, key: &str, value: i64) {
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        let spec = &mut input["scenarios"][section];
+        spec["enabled"] = true.into();
+        spec[key] = value.into();
+        let config: Config = input.try_into().expect("valid TOML");
+        assert!(config.plans().is_err());
     }
 
     #[test_case("connections", 0; "empty send group")]

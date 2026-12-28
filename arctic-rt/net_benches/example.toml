@@ -1,6 +1,6 @@
 [machines.loadgen]
 ssh = "bench@client.example.org"
-# Required for one-way UDP flows.
+# Required for one-way UDP flows and UDP multishot comparisons.
 ip = "10.0.0.1"
 
 [machines.server]
@@ -20,6 +20,21 @@ port = 9008
 connections = 4
 bytes_per_connection = 134217728
 payload_bytes = [4096, 16384, 65536, 262144, 1048576]
+
+[scenarios.tcp_recv_multi]
+enabled = false
+port = 9010
+connections = 8
+requests_per_connection = 4096
+payload_bytes = [4096, 8192, 16384]
+
+[scenarios.udp_recv_multi]
+enabled = false
+port = 9011
+clients = 8
+requests_per_client = 10000
+timeout_ms = 100
+payload_bytes = [64, 512, 1200]
 
 [scenarios.tcp_echo]
 enabled = true

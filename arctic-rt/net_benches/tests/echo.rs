@@ -31,6 +31,7 @@ printf '{"target":{"name":"udp-flow-server"},"executable":"%s"}\n' "$FLOW_SERVER
 printf '{"target":{"name":"bench-info"},"executable":"%s"}\n' "$INFO"
 printf '{"target":{"name":"tcp-send-server"},"executable":"%s"}\n' "$SEND_SERVER"
 printf '{"target":{"name":"tcp-send-loadgen"},"executable":"%s"}\n' "$SEND_LOADGEN"
+printf '{"target":{"name":"multishot-server"},"executable":"%s"}\n' "$MULTI"
 "#,
         ),
         (
@@ -105,6 +106,21 @@ exec sh -c "$1"
     send["bytes_per_connection"] = 262144.into();
     send["payload_bytes"] = vec![4096, 131072].into();
 
+    let tcp = &mut config["scenarios"]["tcp_recv_multi"];
+    tcp["enabled"] = true.into();
+    tcp["port"] = i64::from(port).into();
+    tcp["connections"] = 2.into();
+    tcp["requests_per_connection"] = 256.into();
+    tcp["payload_bytes"] = 4096.into();
+
+    let udp = &mut config["scenarios"]["udp_recv_multi"];
+    udp["enabled"] = true.into();
+    udp["port"] = i64::from(udp_port).into();
+    udp["clients"] = 1.into();
+    udp["requests_per_client"] = 64.into();
+    udp["payload_bytes"] = 1200.into();
+    udp["timeout_ms"] = 1000.into();
+
     fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
@@ -122,6 +138,7 @@ exec sh -c "$1"
         .env("INFO", env!("CARGO_BIN_EXE_bench-info"))
         .env("SEND_SERVER", env!("CARGO_BIN_EXE_tcp-send-server"))
         .env("SEND_LOADGEN", env!("CARGO_BIN_EXE_tcp-send-loadgen"))
+        .env("MULTI", env!("CARGO_BIN_EXE_multishot-server"))
         .args(["test.toml", "reports"])
         .output()?;
 
@@ -443,11 +460,13 @@ exec sh -c "$1"
     assert!(!features.contains("id=\"summary\""));
     assert!(!features.contains("href=\"#summary\""));
     assert!(html.contains("id=\"summary\""));
-    assert!(!features.contains("Kernel · UDP"));
+    assert!(features.contains("Kernel · UDP"));
+    assert!(!html.contains("recv_multi"));
+    assert_eq!(features.matches("recv_multi relative to recv").count(), 2);
     assert!(!features.contains("Runtime · tokio"));
     assert!(features.contains("Runtime · arctic-rt"));
     assert_eq!(features.matches("send_zc relative to send").count(), 2);
-    assert_eq!(features.matches("<svg").count(), 4);
+    assert_eq!(features.matches("<svg").count(), 12);
 
     for (index, mode) in ["send", "send_zc", "send", "send_zc"].iter().enumerate() {
         let file = format!("{}.json", 211 + index);
@@ -460,6 +479,26 @@ exec sh -c "$1"
         assert_eq!(report["reports"][1]["metrics"]["sent_bytes"], 524288);
         assert!(report["summary"]["delivered_mib_per_s"].is_number());
         assert!(report["summary"]["cpu_ms_per_gib"].is_number());
+    }
+
+    let pairs = [
+        (215, "tcp_recv_multi", "recv", "recv_multi"),
+        (217, "udp_recv_multi", "recv", "recv_multi"),
+    ];
+
+    for (first, scenario, single, multi) in pairs {
+        for (index, operation) in [(first, single), (first + 1, multi)] {
+            let file = format!("{index}.json");
+            let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
+            let server = &report["reports"][1]["metrics"];
+            assert!(features.contains(&file));
+            assert!(!html.contains(&file));
+            assert_eq!(report["runtime"], "arctic");
+            assert_eq!(report["operation"], operation);
+            assert_eq!(report["run"]["scenario"], scenario);
+            assert!(server["submissions"].as_u64().is_some_and(|n| n > 0));
+            assert!(server["results"].as_u64().is_some_and(|n| n >= 64));
+        }
     }
 
     fs::remove_dir_all(dir)?;
