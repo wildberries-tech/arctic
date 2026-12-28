@@ -1,32 +1,16 @@
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::process;
 use std::sync::mpsc;
 use std::thread::{self, Builder};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
-use net_benches::traffic::{TIMEOUT, configure};
-use net_benches::{EchoLoad, parameters};
+use net_benches::EchoLoad;
+use net_benches::traffic::{TIMEOUT, configure, run_loadgen, wait_for_start};
 use serde_json::{Value, json};
 
 fn main() -> Result<()> {
-    // Stop generating traffic if the orchestrator disconnects.
-    Builder::new().spawn(|| {
-        let _ = io::stdin().read(&mut [0]);
-        process::exit(1);
-    })?;
-
-    writeln!(io::stdout(), "{}", run(parameters()?)?)?;
-    Ok(())
-}
-
-fn wait_for_start(ready: mpsc::Sender<mpsc::Sender<()>>) -> Result<()> {
-    let (start, signal) = mpsc::channel();
-    ready.send(start)?;
-    drop(ready);
-    signal.recv()?;
-    Ok(())
+    run_loadgen(run)
 }
 
 fn mark_chunk(data: &mut [u8], seq: u32) {

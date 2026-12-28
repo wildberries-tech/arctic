@@ -1,13 +1,37 @@
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::process;
+use std::sync::mpsc;
 use std::thread::{self, Builder};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 
-use crate::{ProxyProfile, Traffic};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::{ProxyProfile, Traffic, parameters};
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn run_loadgen<T: DeserializeOwned>(run: impl FnOnce(T) -> Result<Value>) -> Result<()> {
+    // Stop generating traffic if the orchestrator disconnects.
+    Builder::new().spawn(|| {
+        let _ = io::stdin().read(&mut [0]);
+        process::exit(1);
+    })?;
+
+    writeln!(io::stdout(), "{}", run(parameters()?)?)?;
+    Ok(())
+}
+
+pub fn wait_for_start(ready: mpsc::Sender<mpsc::Sender<()>>) -> Result<()> {
+    let (start, signal) = mpsc::channel();
+    ready.send(start)?;
+    drop(ready);
+    signal.recv()?;
+    Ok(())
+}
 
 pub fn configure(stream: &TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;

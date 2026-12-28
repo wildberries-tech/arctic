@@ -37,3 +37,12 @@ requests_per_connection = 1024
 slow_read_us = 1000
 profiles = ["small_packets", "large_packets", "full_duplex", "slow_client", "slow_upstream"]
 runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+
+[scenarios.tcp_connection_churn]
+enabled = true
+port = 9000
+connections = 8
+cycles_per_client = 256
+# Set to zero to connect and close without sending a request.
+payload_bytes = 64
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]

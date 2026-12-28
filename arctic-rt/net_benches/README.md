@@ -34,11 +34,12 @@ only when the proxy scenario is enabled. The section name assigns the role.
 - `ip` is the data-plane address, independent of SSH. For TCP echo the server binds this address
   and the load generator connects to it directly. Allow the configured TCP port between machines.
   Use a private test network: the echo service does not authenticate clients.
-- Configure workloads independently in `[scenarios.tcp_echo]`, `[scenarios.tcp_streaming]`
-  and `[scenarios.tcp_proxy]`.
+- Configure workloads independently in `[scenarios.tcp_echo]`, `[scenarios.tcp_streaming]`,
+  `[scenarios.tcp_proxy]` and `[scenarios.tcp_connection_churn]`.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
-  At least one scenario must be enabled. The example runs echo, streaming and proxy in that order,
-  producing 77 measurements in one report. The runner validates the configuration before building.
+  At least one scenario must be enabled. The example runs echo, streaming, proxy and connection
+  churn in that order, producing 84 measurements in one report. The runner validates the
+  configuration before building.
 - Remote hosts need a POSIX-compatible login shell, standard Linux utilities
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
   for Arctic, Tokio Uring, Monoio, Glommio and Compio. Ensure file descriptor and thread limits
@@ -113,8 +114,27 @@ and order. Timing includes the start signal, duplex sender thread creation, data
 the final acknowledgement from the upstream after it receives EOF. Control bytes are excluded
 from the byte counts. An inactive direction contributes zero bytes.
 
+## TCP connection churn
+
+`[scenarios.tcp_connection_churn]` uses the load generator and the same server as TCP echo.
+`connections` is the number of parallel clients. Each client performs `cycles_per_client` cycles
+sequentially. A cycle opens a fresh TCP connection, sends and verifies one echo, closes the write
+half, waits for EOF and drops the socket. `payload_bytes` defaults to 64. Set it to 0 to skip the
+exchange and measure connection setup and teardown alone. The upstream is not used.
+
+The timer starts after all client threads have allocated their buffers. Connections/s counts
+completed cycles per wall-clock second. Mean connect time covers `connect_timeout` only. Mean and
+maximum cycle times include connection setup, socket configuration, optional echo verification and
+close. The runner checks the completed count against the server's accepted count.
+
+The example opens 8 × 256 connections per runtime, or 14,336 across seven runtimes. The client
+initiates close, so its ephemeral ports can remain in `TIME_WAIT` across measurements. If you
+exhaust the available ports, reduce `cycles_per_client` or wait before repeating the suite.
+Connection errors fail the measurement rather than being retried or counted as successes.
+
 ## Local checks
 
-Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming and 35 proxy measurements.
+Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming, 35 proxy and
+7 connection churn measurements.
 The integration test substitutes native binaries and local pipes for the cross-build and SSH
 transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.

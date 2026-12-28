@@ -19,6 +19,13 @@ pub enum Metrics {
         mean_rtt_us: f64,
         max_rtt_us: f64,
     },
+    Churn {
+        completed_connections: u64,
+        connections_per_s: f64,
+        mean_connect_us: f64,
+        mean_cycle_us: f64,
+        max_cycle_us: f64,
+    },
     Stream {
         upload_bytes_per_s: f64,
         download_bytes_per_s: f64,
@@ -28,12 +35,33 @@ pub enum Metrics {
 
 impl Metrics {
     pub fn read(reports: &Value) -> Result<Self> {
-        let driver = reports
-            .as_array()
-            .and_then(|rows| rows.iter().find(|r| r["role"] == "loadgen"));
+        let rows = reports.as_array().context("missing worker reports")?;
 
-        let driver = driver.context("missing loadgen report")?;
-        Ok(Self::deserialize(&driver["metrics"])?)
+        let driver = rows
+            .iter()
+            .find(|r| r["role"] == "loadgen")
+            .context("missing loadgen report")?;
+
+        let metrics = Self::deserialize(&driver["metrics"])?;
+
+        if let Self::Churn {
+            completed_connections,
+            ..
+        } = metrics
+        {
+            let accepted = rows
+                .iter()
+                .find(|r| r["role"] == "server")
+                .and_then(|server| server["metrics"]["accepted"].as_u64())
+                .context("missing server connection count")?;
+
+            anyhow::ensure!(
+                accepted == completed_connections,
+                "server accepted {accepted} connections but loadgen completed {completed_connections}"
+            );
+        }
+
+        Ok(metrics)
     }
 
     fn values(&self) -> [f64; 4] {
@@ -50,6 +78,18 @@ impl Metrics {
                 payload_bytes_per_s_each_way / MIB,
                 mean_rtt_us,
                 max_rtt_us,
+            ],
+            Self::Churn {
+                connections_per_s,
+                mean_connect_us,
+                mean_cycle_us,
+                max_cycle_us,
+                ..
+            } => [
+                connections_per_s,
+                mean_connect_us,
+                mean_cycle_us,
+                max_cycle_us,
             ],
             Self::Stream {
                 upload_bytes_per_s,
@@ -156,7 +196,18 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
     for group in groups {
         let (plan, _) = group[0];
-        let is_streaming_echo = matches!(config.runs[plan.run], Scenario::Streaming(_));
+        let scenario = &config.runs[plan.run];
+
+        let name = match scenario {
+            Scenario::Echo(_) => "TCP echo",
+            Scenario::Streaming(_) => "TCP streaming",
+            Scenario::Proxy(_) => "TCP proxy",
+            Scenario::ConnectionChurn(_) => "TCP connection churn",
+        };
+
+        let is_churn = matches!(scenario, Scenario::ConnectionChurn(_));
+        let is_streaming_echo = matches!(scenario, Scenario::Streaming(_));
+
         let is_streaming =
             is_streaming_echo || plan.profile.is_some_and(ProxyProfile::is_streaming);
 
@@ -165,7 +216,14 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             Some(ProxyProfile::SlowClient | ProxyProfile::SlowUpstream)
         );
 
-        let titles = if is_streaming {
+        let titles = if is_churn {
+            [
+                "Connections/s ↑",
+                "Mean connect (µs) ↓",
+                "Mean cycle (µs) ↓",
+                "Max cycle (µs) ↓",
+            ]
+        } else if is_streaming {
             [
                 "Upload MiB/s ↑",
                 "Download MiB/s ↑",
@@ -200,7 +258,9 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
         let bytes = plan.payload_bytes;
 
-        let size = if bytes.is_multiple_of(1024) {
+        let size = if bytes == 0 {
+            "No payload".to_owned()
+        } else if bytes.is_multiple_of(1024) {
             format!("{} KiB", bytes / 1024)
         } else {
             format!("{bytes} B")
@@ -209,7 +269,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
         sections.push(json!({
             "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
-            "streaming_echo": is_streaming_echo,
+            "name": name, "churn": is_churn,
             "plots": plots, "rows": data, "titles": titles,
         }));
     }
@@ -235,6 +295,7 @@ mod tests {
         }
 
         input["scenarios"]["tcp_streaming"]["enabled"] = false.into();
+        input["scenarios"]["tcp_connection_churn"]["enabled"] = false.into();
         input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
         input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
         let config: Config = input.try_into()?;

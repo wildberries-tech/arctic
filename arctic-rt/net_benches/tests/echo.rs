@@ -22,6 +22,7 @@ fn loopback_run() -> Result<()> {
 printf '{"target":{"name":"tcp-echo-server"},"executable":"%s"}\n' "$SERVER"
 printf '{"target":{"name":"tcp-echo-loadgen"},"executable":"%s"}\n' "$LOADGEN"
 printf '{"target":{"name":"tcp-upstream"},"executable":"%s"}\n' "$UPSTREAM"
+printf '{"target":{"name":"tcp-churn-loadgen"},"executable":"%s"}\n' "$CHURN"
 "#,
         ),
         (
@@ -53,6 +54,9 @@ exec sh -c "$1"
         scenario["requests_per_connection"] = 10.into();
     }
 
+    let churn = &mut config["scenarios"]["tcp_connection_churn"];
+    churn["port"] = i64::from(port).into();
+    churn["cycles_per_client"] = 10.into();
     config["scenarios"]["tcp_proxy"]["connections"] = 2.into();
     config["scenarios"]["tcp_proxy"]["upstream_port"] = i64::from(backend).into();
     fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
@@ -63,6 +67,7 @@ exec sh -c "$1"
         .env("SERVER", env!("CARGO_BIN_EXE_tcp-echo-server"))
         .env("LOADGEN", env!("CARGO_BIN_EXE_tcp-echo-loadgen"))
         .env("UPSTREAM", env!("CARGO_BIN_EXE_tcp-upstream"))
+        .env("CHURN", env!("CARGO_BIN_EXE_tcp-churn-loadgen"))
         .args(["test.toml", "reports"])
         .output()?;
 
@@ -75,8 +80,10 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
-    assert_eq!(html.matches("<svg").count(), 44);
-    assert_eq!(html.matches("<section>").count(), 11);
+    assert_eq!(html.matches("<svg").count(), 48);
+    assert_eq!(html.matches("<section>").count(), 12);
+    assert!(html.contains("TCP connection churn"));
+    assert!(html.contains("Connections/s"));
     assert_eq!(html.matches("TCP streaming").count(), 3);
     assert!(html.contains("Upload MiB/s"));
     assert!(html.contains("Receiver delay per chunk"));
@@ -139,6 +146,28 @@ exec sh -c "$1"
         } else {
             assert_eq!(metrics["requests"], 20);
         }
+    }
+
+    for i in 78..=84 {
+        let file = format!("{i:03}.json");
+        let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
+
+        let roles = report["reports"]
+            .as_array()
+            .context("missing churn roles")?;
+
+        let metrics = &roles[0]["metrics"];
+        assert_eq!(report["run"]["scenario"], "tcp_connection_churn");
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[1]["metrics"]["accepted"], 80);
+        assert_eq!(metrics["completed_connections"], 80);
+
+        let rate = metrics["connections_per_s"]
+            .as_f64()
+            .context("missing connection rate")?;
+
+        assert!(rate > 0.0);
+        assert!(html.contains(&file));
     }
 
     fs::remove_dir_all(dir)?;

@@ -42,5 +42,9 @@ name = "tcp-upstream"
 required-features = ["workers"]
 
 [[bin]]
+name = "tcp-churn-loadgen"
+required-features = ["workers"]
+
+[[bin]]
 name = "tcp-echo-loadgen"
 required-features = ["workers"]

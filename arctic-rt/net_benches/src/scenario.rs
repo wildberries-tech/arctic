@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use net_benches::{EchoLoad, ProxyProfile, Runtime, TcpServer, Traffic, Upstream};
+use net_benches::{ChurnLoad, EchoLoad, ProxyProfile, Runtime, TcpServer, Traffic, Upstream};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
@@ -129,6 +129,24 @@ pub struct TcpProxy {
     slow_read_us: u64,
 }
 
+fn churn_payload() -> usize {
+    64
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpConnectionChurn {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    connections: usize,
+    cycles_per_client: u32,
+    #[serde(default = "churn_payload")]
+    payload_bytes: usize,
+    #[serde(default = "runtimes")]
+    runtimes: Vec<Runtime>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "scenario")]
 pub enum Scenario {
@@ -138,6 +156,8 @@ pub enum Scenario {
     Streaming(TcpEcho),
     #[serde(rename = "tcp_proxy")]
     Proxy(TcpProxy),
+    #[serde(rename = "tcp_connection_churn")]
+    ConnectionChurn(TcpConnectionChurn),
 }
 
 fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Error> {
@@ -147,6 +167,7 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         tcp_echo: Option<TcpEcho>,
         tcp_streaming: Option<TcpEcho>,
         tcp_proxy: Option<TcpProxy>,
+        tcp_connection_churn: Option<TcpConnectionChurn>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -162,6 +183,10 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
 
     if let Some(proxy) = sections.tcp_proxy.filter(|s| s.enabled) {
         runs.push(Scenario::Proxy(proxy));
+    }
+
+    if let Some(churn) = sections.tcp_connection_churn.filter(|s| s.enabled) {
+        runs.push(Scenario::ConnectionChurn(churn));
     }
 
     Ok(runs)
@@ -216,7 +241,7 @@ impl Config {
         scenario: &Scenario,
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
-        let (port, connections, requests_per_connection, runtimes) = match scenario {
+        let (port, connections, iterations, runtimes) = match scenario {
             Scenario::Echo(s) | Scenario::Streaming(s) => (
                 s.port,
                 s.connections,
@@ -229,6 +254,9 @@ impl Config {
                 s.requests_per_connection,
                 &s.runtimes,
             ),
+            Scenario::ConnectionChurn(s) => {
+                (s.port, s.connections, s.cycles_per_client, &s.runtimes)
+            }
         };
 
         let server = &self.machines.server;
@@ -238,10 +266,12 @@ impl Config {
             (1..=1024).contains(&connections),
             "connections must be 1..=1024"
         );
-        ensure!(
-            requests_per_connection > 0,
-            "requests_per_connection must be positive"
-        );
+
+        if matches!(scenario, Scenario::ConnectionChurn(_)) {
+            ensure!(iterations > 0, "cycles_per_client must be positive");
+        } else {
+            ensure!(iterations > 0, "requests_per_connection must be positive");
+        }
 
         let mut add = |size, backend: Option<(&'a Machine, Upstream)>| {
             for &runtime in runtimes {
@@ -272,13 +302,26 @@ impl Config {
                     }),
                 });
 
-                let load = EchoLoad {
-                    address,
-                    connections,
-                    payload_bytes: size,
-                    requests_per_connection,
-                    streaming_echo: matches!(scenario, Scenario::Streaming(_)),
-                    traffic,
+                let (binary, params) = if let Scenario::ConnectionChurn(churn) = scenario {
+                    let load = ChurnLoad {
+                        address,
+                        connections,
+                        payload_bytes: size,
+                        cycles_per_client: churn.cycles_per_client,
+                    };
+
+                    ("tcp-churn-loadgen", json!(load))
+                } else {
+                    let load = EchoLoad {
+                        address,
+                        connections,
+                        payload_bytes: size,
+                        requests_per_connection: iterations,
+                        streaming_echo: matches!(scenario, Scenario::Streaming(_)),
+                        traffic,
+                    };
+
+                    ("tcp-echo-loadgen", json!(load))
                 };
 
                 plans.push(Plan {
@@ -290,8 +333,8 @@ impl Config {
                     driver: Worker {
                         role: Role::Loadgen,
                         machine: &self.machines.loadgen,
-                        binary: "tcp-echo-loadgen",
-                        params: json!(load),
+                        binary,
+                        params,
                     },
                 });
             }
@@ -308,6 +351,13 @@ impl Config {
                     );
                     add(size, None);
                 }
+            }
+            Scenario::ConnectionChurn(churn) => {
+                ensure!(
+                    churn.payload_bytes <= 1048576,
+                    "payload_bytes must be 0..=1048576"
+                );
+                add(churn.payload_bytes, None);
             }
             Scenario::Proxy(proxy) => {
                 let machine = self
@@ -331,7 +381,7 @@ impl Config {
                     let traffic = Traffic {
                         profile,
                         slow_read_us: proxy.slow_read_us,
-                        chunks: requests_per_connection,
+                        chunks: iterations,
                     };
 
                     let params = Upstream {
@@ -363,6 +413,7 @@ mod tests {
         let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
         input["scenarios"]["tcp_proxy"]["enabled"] = false.into();
         input["scenarios"][disabled]["enabled"] = false.into();
+        input["scenarios"]["tcp_connection_churn"]["enabled"] = false.into();
         let mut config: Config = input.try_into().expect("valid echo config");
         config.machines.upstream = None;
 
@@ -384,10 +435,10 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 77);
+        assert_eq!(plans.len(), 84);
         let echo = &plans[0];
 
-        for plan in &plans[42..] {
+        for plan in &plans[42..77] {
             let backend = &plan.services[0];
             let proxy = &plan.services[1];
             assert_eq!(backend.role, Role::Upstream);
@@ -398,6 +449,7 @@ mod tests {
         }
     }
 
+    #[test_case("cycles_per_client = 256", "cycles_per_client = 0"; "empty churn")]
     #[test_case("enabled = true", "enabled = false"; "all disabled")]
     #[test_case("[4096, 8192, 16384]", "0"; "empty payload")]
     #[test_case("4096", "8192"; "duplicate size")]

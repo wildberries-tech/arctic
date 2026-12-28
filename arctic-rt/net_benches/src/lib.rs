@@ -81,6 +81,14 @@ pub struct TcpServer {
     pub upstream: Option<SocketAddr>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ChurnLoad {
+    pub address: SocketAddr,
+    pub connections: usize,
+    pub cycles_per_client: u32,
+    pub payload_bytes: usize,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EchoLoad {
     pub address: SocketAddr,
