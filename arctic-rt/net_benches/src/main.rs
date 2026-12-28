@@ -97,7 +97,7 @@ fn execute(
 
     let mut reports = vec![driver.finish()?];
 
-    if let Scenario::UdpSend(spec) | Scenario::UdpReceive(spec) = scenario {
+    if let Some(spec) = scenario.udp_flow() {
         // UDP has no EOF. Leave the receiver running for packets still in flight.
         thread::sleep(Duration::from_millis(spec.drain_ms));
     }
@@ -166,9 +166,13 @@ fn main() -> Result<()> {
             .and_then(|reports| {
                 report["reports"] = reports;
 
-                if let Scenario::UdpSend(spec) | Scenario::UdpReceive(spec) = scenario {
-                    let summary =
-                        report::udp_flow(&report["reports"], spec.datagrams, plan.payload_bytes)?;
+                if let Some(spec) = scenario.udp_flow() {
+                    let summary = report::udp_flow(
+                        &report["reports"],
+                        spec.datagrams,
+                        plan.payload_bytes,
+                        spec.bursts(),
+                    )?;
 
                     report["summary"] = json!(summary);
                     return Ok(summary);

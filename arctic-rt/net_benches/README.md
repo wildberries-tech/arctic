@@ -37,11 +37,11 @@ only when the proxy scenario is enabled. The section name assigns the role.
 - Configure workloads independently in `[scenarios.tcp_echo]`, `[scenarios.tcp_streaming]`,
   `[scenarios.tcp_proxy]`, `[scenarios.tcp_connection_churn]`, `[scenarios.tcp_half_close]`,
   `[scenarios.tcp_idle]`, `[scenarios.tcp_abrupt]`, `[scenarios.udp_echo]`, `[scenarios.udp_send]`
-  and `[scenarios.udp_receive]`.
+  `[scenarios.udp_receive]` and `[scenarios.udp_burst]`.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
   At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
-  churn, half-close, idle, abrupt connections, UDP echo, UDP send and UDP receive in that order,
-  producing 189 measurements in one report. The runner validates the configuration before building.
+  churn, half-close, idle, abrupt connections, UDP echo, UDP send, UDP receive and UDP burst in
+  that order, producing 210 measurements in one report. The runner validates the configuration before building.
 - Remote hosts need a POSIX-compatible login shell, standard Linux utilities
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
   for Arctic, Tokio Uring, Monoio, Glommio and Compio. Ensure file descriptor and thread limits
@@ -231,10 +231,26 @@ part of the drain does not affect rates. The clocks need not be synchronized. Lo
 of sent packets not delivered by shutdown. A run with no deliveries fails. JSON includes both local
 durations, counts, duplicates and a combined summary. Both hosts and the network can limit delivery.
 
+## UDP burst
+
+`[scenarios.udp_burst]` uses the same endpoints and socket setup as UDP receive. The load generator
+sends `burst_size` datagrams back to back, waits `gap_us` microseconds after the last send in the
+burst, then starts the next burst. The OS may extend the pause. There is no initial or final pause,
+no acknowledgement and no retry. `drain_ms` still applies after the last burst.
+
+`datagrams` is the total per measurement. It must be an exact multiple of `burst_size` with at least
+two packets per burst, 2 to 1,000,000 bursts and a gap from 1 µs to 60 seconds. The example sends 200 bursts of
+512 datagrams with a 1 ms gap for each payload size and runtime.
+
+The first chart shows the percentage of bursts delivered in full. Sequence numbers define burst
+membership, not arrival times. Reordered packets count and duplicates cannot fill a gap. The other
+charts show delivered datagrams/s, delivered MiB/s and packet loss. Rates include the pauses
+between bursts. JSON also includes the send rate and the number of complete bursts.
+
 ## Local checks
 
 Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming, 42 proxy,
 7 connection churn, 21 half-close, 7 idle, 7 abrupt connection, 21 UDP echo, 21 UDP send and
-21 UDP receive measurements.
+21 UDP receive and 21 UDP burst measurements.
 The integration test substitutes native binaries and local pipes for the cross-build and SSH
 transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.

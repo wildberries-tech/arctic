@@ -98,3 +98,13 @@ datagrams = 100000
 drain_ms = 100
 payload_bytes = [64, 512, 1200]
 runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+
+[scenarios.udp_burst]
+enabled = true
+port = 9007
+datagrams = 102400
+burst_size = 512
+gap_us = 1000
+drain_ms = 100
+payload_bytes = [64, 512, 1200]
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]

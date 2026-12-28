@@ -85,7 +85,10 @@ exec sh -c "$1"
     udp["requests_per_client"] = 10.into();
     udp["timeout_ms"] = 1000.into();
 
-    for name in ["udp_send", "udp_receive"] {
+    config["scenarios"]["udp_burst"]["burst_size"] = 8.into();
+    config["scenarios"]["udp_burst"]["gap_us"] = 2000.into();
+
+    for name in ["udp_send", "udp_receive", "udp_burst"] {
         let flow = &mut config["scenarios"][name];
         flow["port"] = i64::from(udp_port).into();
         flow["datagrams"] = 32.into();
@@ -118,8 +121,11 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
-    assert_eq!(html.matches("<svg").count(), 108);
-    assert_eq!(html.matches("<section>").count(), 27);
+    assert_eq!(html.matches("<svg").count(), 120);
+    assert_eq!(html.matches("<section>").count(), 30);
+    assert_eq!(html.matches("UDP burst").count(), 3);
+    assert!(html.contains("Complete bursts (%)"));
+    assert!(html.contains("4 bursts × 8 datagrams"));
     assert_eq!(html.matches("UDP send").count(), 3);
     assert_eq!(html.matches("UDP receive").count(), 3);
     assert!(html.contains("Delivered MiB/s"));
@@ -306,6 +312,7 @@ exec sh -c "$1"
     let flows = [
         (148, "udp_send", "server", "loadgen"),
         (169, "udp_receive", "loadgen", "server"),
+        (190, "udp_burst", "loadgen", "server"),
     ];
 
     for (first, scenario, source, destination) in flows {
@@ -329,6 +336,20 @@ exec sh -c "$1"
             assert_eq!(report["summary"]["loss_percent"], 0.);
             assert!(html.contains(&file));
         }
+    }
+
+    for i in 190..=210 {
+        let file = format!("{i:03}.json");
+        let report: Value = serde_json::from_slice(&fs::read(reports.join(file))?)?;
+        let roles = &report["reports"];
+
+        let duration = roles[0]["metrics"]["send_s"]
+            .as_f64()
+            .context("missing send duration")?;
+
+        assert!(duration >= 0.006);
+        assert_eq!(roles[1]["metrics"]["complete_bursts"], 4);
+        assert_eq!(report["summary"]["complete_bursts_percent"], 100.);
     }
 
     fs::remove_dir_all(dir)?;

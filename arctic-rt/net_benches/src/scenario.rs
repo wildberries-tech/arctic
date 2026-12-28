@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use net_benches::{
-    ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, TcpServer, Traffic, UdpFlow,
-    UdpFlowServer, UdpLoad, UdpServer, Upstream,
+    Burst, ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, TcpServer, Traffic,
+    UdpFlow, UdpFlowServer, UdpLoad, UdpServer, Upstream,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -207,10 +207,20 @@ pub struct UdpStream {
     port: u16,
     pub datagrams: u32,
     pub drain_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    burst_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gap_us: Option<u64>,
     #[serde(deserialize_with = "sizes")]
     payload_bytes: Vec<usize>,
     #[serde(default = "runtimes")]
     runtimes: Vec<Runtime>,
+}
+
+impl UdpStream {
+    pub fn bursts(&self) -> Option<u32> {
+        self.datagrams.checked_div(self.burst_size?)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -236,6 +246,17 @@ pub enum Scenario {
     UdpSend(UdpStream),
     #[serde(rename = "udp_receive")]
     UdpReceive(UdpStream),
+    #[serde(rename = "udp_burst")]
+    UdpBurst(UdpStream),
+}
+
+impl Scenario {
+    pub fn udp_flow(&self) -> Option<&UdpStream> {
+        match self {
+            Self::UdpSend(spec) | Self::UdpReceive(spec) | Self::UdpBurst(spec) => Some(spec),
+            _ => None,
+        }
+    }
 }
 
 fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Error> {
@@ -252,6 +273,7 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         udp_echo: Option<UdpEcho>,
         udp_send: Option<UdpStream>,
         udp_receive: Option<UdpStream>,
+        udp_burst: Option<UdpStream>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -295,6 +317,10 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
 
     if let Some(receive) = sections.udp_receive.filter(|s| s.enabled) {
         runs.push(Scenario::UdpReceive(receive));
+    }
+
+    if let Some(burst) = sections.udp_burst.filter(|s| s.enabled) {
+        runs.push(Scenario::UdpBurst(burst));
     }
 
     Ok(runs)
@@ -349,9 +375,28 @@ impl Config {
         &'a self,
         run: usize,
         spec: &UdpStream,
-        is_send: bool,
+        scenario: &Scenario,
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
+        let is_send = matches!(scenario, Scenario::UdpSend(_));
+
+        let burst = if matches!(scenario, Scenario::UdpBurst(_)) {
+            let burst = Burst {
+                size: spec.burst_size.context("udp_burst requires burst_size")?,
+                gap_us: spec.gap_us.context("udp_burst requires gap_us")?,
+            };
+
+            burst.count(spec.datagrams)?;
+            Some(burst)
+        } else {
+            ensure!(
+                spec.burst_size.is_none() && spec.gap_us.is_none(),
+                "burst_size and gap_us are only valid for udp_burst"
+            );
+
+            None
+        };
+
         let server = self.machines.server.endpoint(spec.port, Role::Server)?;
         let loadgen = self.machines.loadgen.endpoint(spec.port, Role::Loadgen)?;
         ensure!(server != loadgen, "UDP endpoints must be distinct");
@@ -386,6 +431,7 @@ impl Config {
                     local: server,
                     peer: loadgen,
                     is_sender: is_send,
+                    burst,
                     datagrams: spec.datagrams,
                     payload_bytes,
                     tag: tags.hash_one(plans.len()) as u32,
@@ -512,8 +558,9 @@ impl Config {
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
         let (port, connections, iterations, runtimes) = match scenario {
-            Scenario::UdpSend(spec) => return self.expand_flow(run, spec, true, plans),
-            Scenario::UdpReceive(spec) => return self.expand_flow(run, spec, false, plans),
+            Scenario::UdpSend(spec) | Scenario::UdpReceive(spec) | Scenario::UdpBurst(spec) => {
+                return self.expand_flow(run, spec, scenario, plans);
+            }
             Scenario::UdpEcho(spec) => return self.expand_udp(run, spec, plans),
             Scenario::Echo(s) | Scenario::Streaming(s) => (
                 s.port,
@@ -659,7 +706,10 @@ impl Config {
             };
 
         match scenario {
-            Scenario::UdpEcho(_) | Scenario::UdpSend(_) | Scenario::UdpReceive(_) => {
+            Scenario::UdpEcho(_)
+            | Scenario::UdpSend(_)
+            | Scenario::UdpReceive(_)
+            | Scenario::UdpBurst(_) => {
                 anyhow::bail!("UDP scenario reached TCP planner")
             }
             Scenario::Echo(echo) | Scenario::Streaming(echo) => {
@@ -783,6 +833,7 @@ mod tests {
         input["scenarios"]["udp_echo"]["enabled"] = false.into();
         input["scenarios"]["udp_send"]["enabled"] = false.into();
         input["scenarios"]["udp_receive"]["enabled"] = false.into();
+        input["scenarios"]["udp_burst"]["enabled"] = false.into();
         let mut config: Config = input.try_into().expect("valid echo config");
         config.machines.upstream = None;
 
@@ -804,7 +855,7 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 189);
+        assert_eq!(plans.len(), 210);
         let echo = &plans[0];
 
         for plan in &plans[42..84] {
@@ -837,6 +888,11 @@ mod tests {
     #[test_case("payload_bytes = 64", "payload_bytes = 0"; "empty abrupt echo")]
     #[test_case("[64, 512, 1200]", "7"; "missing UDP header")]
     #[test_case("[64, 512, 1200]", "65508"; "oversized UDP datagram")]
+    #[test_case("burst_size = 512", "burst_size = 0"; "empty UDP burst")]
+    #[test_case("burst_size = 512", "burst_size = 513"; "partial UDP burst")]
+    #[test_case("gap_us = 1000", "gap_us = 0"; "no UDP burst gap")]
+    #[test_case("gap_us = 1000", "gap_us = 60000001"; "excessive UDP burst gap")]
+    #[test_case("gap_us = 1000", ""; "missing UDP burst gap")]
     #[test_case("drain_ms = 100", "drain_ms = 0"; "no UDP drain")]
     #[test_case("datagrams = 100000", "datagrams = 0"; "empty UDP flow")]
     #[test_case("10.0.0.1", "10.0.0.2"; "identical UDP endpoints")]

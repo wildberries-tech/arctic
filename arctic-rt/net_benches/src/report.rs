@@ -18,6 +18,8 @@ pub enum Metrics {
         delivered_per_s: f64,
         delivered_bytes_per_s: f64,
         loss_percent: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        complete_bursts_percent: Option<f64>,
     },
     UdpEcho {
         replies_per_s: f64,
@@ -63,7 +65,12 @@ pub enum Metrics {
     },
 }
 
-pub fn udp_flow(reports: &Value, expected: u32, size: usize) -> Result<Metrics> {
+pub fn udp_flow(
+    reports: &Value,
+    expected: u32,
+    size: usize,
+    bursts: Option<u32>,
+) -> Result<Metrics> {
     let sender = &reports[0]["metrics"];
     let receiver = &reports[1]["metrics"];
     let sent = sender["sent"].as_u64().context("missing UDP send count")?;
@@ -90,10 +97,28 @@ pub fn udp_flow(reports: &Value, expected: u32, size: usize) -> Result<Metrics> 
         "invalid UDP delivery count {received}/{sent}"
     );
 
+    let complete_bursts_percent = if let Some(count) = bursts {
+        let complete = receiver["complete_bursts"]
+            .as_u64()
+            .context("missing complete burst count")?;
+
+        let count = u64::from(count);
+
+        anyhow::ensure!(
+            count > 0 && receiver["bursts"] == count && complete <= count,
+            "invalid UDP burst count"
+        );
+
+        Some(complete as f64 * 100. / count as f64)
+    } else {
+        None
+    };
+
     // Compare local durations, never timestamps from different machines.
     let delivered_per_s = received as f64 / send_s.max(receive_s);
 
     Ok(Metrics::UdpFlow {
+        complete_bursts_percent,
         sent_per_s: sent as f64 / send_s,
         delivered_per_s,
         delivered_bytes_per_s: delivered_per_s * size as f64,
@@ -212,8 +237,9 @@ impl Metrics {
                 delivered_per_s,
                 delivered_bytes_per_s,
                 loss_percent,
+                complete_bursts_percent,
             } => [
-                sent_per_s,
+                complete_bursts_percent.unwrap_or(sent_per_s),
                 delivered_per_s,
                 delivered_bytes_per_s / MIB,
                 loss_percent,
@@ -408,6 +434,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             Scenario::UdpEcho(_) => "UDP echo",
             Scenario::UdpSend(_) => "UDP send",
             Scenario::UdpReceive(_) => "UDP receive",
+            Scenario::UdpBurst(_) => "UDP burst",
             Scenario::Echo(_) => "TCP echo",
             Scenario::Streaming(_) => "TCP streaming",
             Scenario::Proxy(_) => "TCP proxy",
@@ -433,17 +460,20 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
         let flow = match scenario {
             Scenario::UdpSend(_) => Some("server → loadgen"),
-            Scenario::UdpReceive(_) => Some("loadgen → server"),
+            Scenario::UdpReceive(_) | Scenario::UdpBurst(_) => Some("loadgen → server"),
             _ => None,
         };
 
+        let bursts = scenario.udp_flow().and_then(|spec| spec.bursts());
+
         let titles = if flow.is_some() {
-            [
-                "Sent/s ↑",
-                "Delivered/s ↑",
-                "Delivered MiB/s ↑",
-                "Loss (%) ↓",
-            ]
+            let first = if bursts.is_some() {
+                "Complete bursts (%) ↑"
+            } else {
+                "Sent/s ↑"
+            };
+
+            [first, "Delivered/s ↑", "Delivered MiB/s ↑", "Loss (%) ↓"]
         } else if is_udp {
             [
                 "Replies/s ↑",
@@ -527,7 +557,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),
-            "idle_ms": plan.idle_ms, "abrupt": is_abrupt, "udp": is_udp, "flow": flow,
+            "idle_ms": plan.idle_ms, "abrupt": is_abrupt, "udp": is_udp, "flow": flow, "bursts": bursts,
             "cycles": plan.driver.params["cycles_per_client"], "half_close": plan.half_close.is_some(),
             "plots": plots, "rows": data, "titles": titles,
         }));
@@ -552,7 +582,7 @@ mod tests {
             {"metrics": {"received": 80, "receive_s": 2., "duplicates": 5}}
         ]);
 
-        let rates = udp_flow(&reports, 100, 1024)?.values();
+        let rates = udp_flow(&reports, 100, 1024, None)?.values();
         assert_eq!(rates, [100., 40., 40. / 1024., 20.]);
         Ok(())
     }
@@ -596,6 +626,7 @@ mod tests {
         input["scenarios"]["udp_echo"]["enabled"] = false.into();
         input["scenarios"]["udp_send"]["enabled"] = false.into();
         input["scenarios"]["udp_receive"]["enabled"] = false.into();
+        input["scenarios"]["udp_burst"]["enabled"] = false.into();
         input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
         input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
         let config: Config = input.try_into()?;

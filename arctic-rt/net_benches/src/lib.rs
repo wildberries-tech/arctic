@@ -150,6 +150,37 @@ pub struct EchoLoad {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Burst {
+    pub size: u32,
+    pub gap_us: u64,
+}
+
+impl Burst {
+    pub fn count(self, datagrams: u32) -> Result<u32> {
+        anyhow::ensure!(self.size >= 2, "burst_size must be at least 2");
+
+        anyhow::ensure!(
+            (1..=60_000_000).contains(&self.gap_us),
+            "gap_us must be 1..=60000000"
+        );
+
+        anyhow::ensure!(
+            datagrams.is_multiple_of(self.size),
+            "datagrams must be a multiple of burst_size"
+        );
+
+        let count = datagrams / self.size;
+
+        anyhow::ensure!(
+            (2..=1_000_000).contains(&count),
+            "UDP burst requires 2..=1000000 bursts"
+        );
+
+        Ok(count)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct UdpFlow {
     pub local: SocketAddr,
     pub peer: SocketAddr,
@@ -157,6 +188,8 @@ pub struct UdpFlow {
     pub datagrams: u32,
     pub tag: u32,
     pub is_sender: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst: Option<Burst>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
