@@ -144,14 +144,27 @@ exec sh -c "$1"
 
     assert!(!html.contains("bench@"));
     assert_eq!(html.matches("<svg").count(), 120);
-    assert_eq!(html.matches("<section>").count(), 30);
-    assert_eq!(html.matches("UDP burst").count(), 3);
+    assert_eq!(html.matches("<section id=\"scenario-").count(), 30);
+    assert_eq!(html.matches("background:hsl(").count(), 210);
+
+    for index in 1..=30 {
+        let link = format!("href=\"#scenario-{index}\"");
+        let target = format!("id=\"scenario-{index}\"");
+        assert_eq!(html.matches(&link).count(), 1);
+        assert_eq!(html.matches(&target).count(), 1);
+    }
+
+    let (_, details) = html
+        .split_once("id=\"environment\"")
+        .context("missing environment")?;
+
+    assert_eq!(details.matches("UDP burst").count(), 3);
     assert!(html.contains("Complete bursts (%)"));
     assert!(html.contains("4 bursts × 8 datagrams"));
-    assert_eq!(html.matches("UDP send").count(), 3);
-    assert_eq!(html.matches("UDP receive").count(), 3);
+    assert_eq!(details.matches("UDP send").count(), 3);
+    assert_eq!(details.matches("UDP receive").count(), 3);
     assert!(html.contains("Delivered MiB/s"));
-    assert_eq!(html.matches("UDP echo").count(), 3);
+    assert_eq!(details.matches("UDP echo").count(), 3);
     assert!(html.contains("Loss (%)"));
     assert!(html.contains("TCP abrupt connections"));
     assert!(html.contains("Resets/s"));
@@ -159,12 +172,12 @@ exec sh -c "$1"
     assert!(html.contains("Idle CPU"));
     assert!(html.contains("Server RSS"));
     assert!(html.contains("P99 wake RTT"));
-    assert_eq!(html.matches("TCP half-close").count(), 3);
+    assert_eq!(details.matches("TCP half-close").count(), 3);
     assert!(html.contains("TCP proxy / half_close"));
     assert!(html.contains("Mean TTFB"));
     assert!(html.contains("TCP connection churn"));
     assert!(html.contains("Connections/s"));
-    assert_eq!(html.matches("TCP streaming").count(), 3);
+    assert_eq!(details.matches("TCP streaming").count(), 3);
     assert!(html.contains("Upload MiB/s"));
     assert!(html.contains("Receiver delay per chunk"));
 

@@ -1,3 +1,7 @@
+#[path = "../../benches/support/bench_report/summary.rs"]
+mod summary;
+
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -10,6 +14,8 @@ use tinytemplate::TinyTemplate;
 
 use crate::environment::{Environment, fields, socket_settings};
 use crate::scenario::{Config, Plan, Scenario};
+
+use self::summary::Summary;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
@@ -457,6 +463,7 @@ fn render(
     });
 
     let mut sections = Vec::new();
+    let mut summary = Summary::default();
 
     let exchange_titles = [
         "Requests/s ↑",
@@ -563,15 +570,31 @@ fn render(
             plots.push(json!({"title": title, "svg": chart(group, i)?}));
         }
 
+        let mut metrics = BTreeMap::new();
+
         for (plan, row) in group {
-            let values = row
-                .result
-                .as_ref()
-                .ok()
-                .map(|m| m.values().map(format_metric));
+            let raw = row.result.as_ref().ok().map(Metrics::values);
+            let values = raw.map(|values| values.map(format_metric));
+            let runtime = serde_json::to_value(plan.runtime)?;
+            let label = runtime.as_str().context("expected a runtime name")?;
+
+            let directed = raw
+                .into_iter()
+                .flatten()
+                .zip(titles)
+                .map(|(value, title)| {
+                    if title.ends_with('↑') {
+                        value
+                    } else {
+                        -value
+                    }
+                })
+                .collect();
+
+            metrics.insert(label.to_owned(), directed);
 
             data.push(json!({
-                "runtime": plan.runtime,
+                "runtime": runtime,
                 "version": environment.runtime_version(plan.runtime).unwrap_or("—"),
                 "samples": row.samples,
                 "file": row.file,
@@ -594,8 +617,18 @@ fn render(
             None => size_label(bytes),
         };
 
+        let profile = serde_json::to_value(plan.profile)?;
+
+        let suffix = profile
+            .as_str()
+            .map(|p| format!(" / {p}"))
+            .unwrap_or_default();
+
+        let title = format!("{} · {name}{suffix} · {size}", plan.run + 1);
+        let id = summary.add(title, metrics, titles.len());
+
         sections.push(json!({
-            "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
+            "id": id, "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),
             "idle_ms": plan.idle_ms, "abrupt": is_abrupt, "udp": is_udp, "flow": flow, "bursts": bursts,
@@ -607,10 +640,13 @@ fn render(
     }
 
     let mut template = TinyTemplate::new();
+    template.add_template("summary", summary::TEMPLATE)?;
     template.add_template("index", include_str!("index.html.tt"))?;
 
     let context = json!({
         "environment": environment.html(), "sections": sections, "css": include_str!("style.css"),
+        "summary_css": summary::CSS,
+        "summary": summary.context("All four chart metrics count. Higher is better for ↑ and lower is better for ↓. Each payload size and proxy profile is scored separately."),
     });
 
     Ok(template.render("index", &context)?)
@@ -698,7 +734,8 @@ mod tests {
         ];
 
         let page = render(&config, &plans, &results, &Environment::default())?;
-        assert_eq!(page.matches("<section>").count(), 2);
+        assert_eq!(page.matches("<section id=\"scenario-").count(), 2);
+        assert!(page.contains("href=\"#scenario-2\""));
         assert!(page.contains("&lt;failed&gt;"));
         assert!(page.contains("1234.00"));
         assert!(page.contains("TCP echo"));

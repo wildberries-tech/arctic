@@ -1,0 +1,60 @@
+.scores {
+    background: white;
+    border-radius: 12px;
+    padding: 1.25rem;
+    font-size: 14px;
+}
+
+.scores p {
+    margin: 0.5rem 0;
+    color: #536679;
+}
+
+.matrix {
+    overflow: auto;
+    max-height: 75vh;
+}
+
+.matrix table {
+    margin: 0;
+    font-size: 13px;
+    border-collapse: separate;
+    border-spacing: 2px;
+}
+
+.matrix th,
+.matrix td {
+    border: none;
+    border-radius: 4px;
+    text-align: center;
+    padding: 0.4rem;
+    background: #f2f6fa;
+    font-weight: 600;
+}
+
+.matrix th:first-child {
+    text-align: left;
+    position: sticky;
+    left: 0;
+    white-space: normal;
+    min-width: 10rem;
+    max-width: 18rem;
+}
+
+.matrix thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+}
+
+.matrix thead th:first-child {
+    z-index: 2;
+}
+
+@media print {
+    .matrix {
+        max-height: none;
+        overflow: visible;
+        print-color-adjust: exact;
+    }
+}

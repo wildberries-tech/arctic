@@ -17,6 +17,7 @@ mod chart;
 mod profile;
 #[path = "../results.rs"]
 mod results;
+mod summary;
 mod system;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +31,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tinytemplate::TinyTemplate;
 use walkdir::WalkDir;
+
+use self::summary::Summary;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -64,6 +67,7 @@ struct Row {
     runtime: String,
     version: Option<String>,
     value: f64,
+    metrics: Vec<f64>,
     cells: Vec<String>,
     link: Option<String>,
 }
@@ -211,6 +215,7 @@ fn criterion(sections: &mut Sections, home: &Path, path: &Path) -> Result<bool> 
             runtime,
             version,
             value: ns,
+            metrics: vec![-ns],
             link,
             cells: vec![
                 format!("{ns:.2}"),
@@ -241,7 +246,7 @@ fn custom(sections: &mut Sections, batch: Batch) -> bool {
         _ => return false,
     };
     for result in batch.results {
-        let (kind, value, cells) = match result.metric {
+        let (kind, value, metrics, cells) = match result.metric {
             Metric::Timing {
                 ns,
                 allocs,
@@ -250,6 +255,7 @@ fn custom(sections: &mut Sections, batch: Batch) -> bool {
             } => (
                 Kind::Timing,
                 ns,
+                vec![-ns, -allocs, -bytes, -(peak as f64)],
                 vec![
                     format!("{ns:.2}"),
                     format!("{:.0}", 1e9 / ns),
@@ -267,6 +273,12 @@ fn custom(sections: &mut Sections, batch: Batch) -> bool {
             } => (
                 Kind::Accuracy,
                 median_us,
+                vec![
+                    -median_us.abs(),
+                    -min_us.abs(),
+                    -max_us.abs(),
+                    -(early as f64 / samples as f64),
+                ],
                 vec![
                     format!("{median_us:.2}"),
                     format!("{min_us:.2}"),
@@ -288,6 +300,7 @@ fn custom(sections: &mut Sections, batch: Batch) -> bool {
                 runtime: runtime.into(),
                 version: batch.runtime_version.clone(),
                 value,
+                metrics,
                 cells,
                 link: None,
             },
@@ -321,7 +334,7 @@ fn scenario(label: &str) -> (usize, &str) {
     (size.unwrap_or(usize::MAX), label)
 }
 
-fn render_card(title: &str, card: &mut Card) -> Result<Value> {
+fn render_card(title: &str, card: &mut Card, group: &str, summary: &mut Summary) -> Result<Value> {
     card.rows.sort_by(|a, b| {
         a.parameter
             .cmp(&b.parameter)
@@ -359,6 +372,19 @@ fn render_card(title: &str, card: &mut Card) -> Result<Value> {
         _ => title.to_owned(),
     };
 
+    // The sorted rows align the same parameter values across runtimes.
+    let mut metrics = BTreeMap::<String, Vec<f64>>::new();
+
+    for row in &card.rows {
+        metrics
+            .entry(row.runtime.clone())
+            .or_default()
+            .extend_from_slice(&row.metrics);
+    }
+
+    let width = xs.len().max(1) * card.rows.first().map_or(0, |row| row.metrics.len());
+    let id = summary.add(format!("{group} · {title}"), metrics, width);
+
     let rows: Vec<_> = card
         .rows
         .iter()
@@ -385,7 +411,7 @@ fn render_card(title: &str, card: &mut Card) -> Result<Value> {
     }
 
     Ok(
-        json!({"title":title, "columns":card.kind.columns(), "rows":rows, "plots":plots,
+        json!({"id":id, "title":title, "columns":card.kind.columns(), "rows":rows, "plots":plots,
         "axis":card.axis, "legend":legend,
         "scoped":card.rows.iter().any(|row| row.runtime == "arctic-scoped")}),
     )
@@ -478,6 +504,7 @@ fn main() -> Result<()> {
     }
 
     let settings = profile_summary(&sections);
+    let mut summary = Summary::default();
     let mut groups = Vec::new();
     let mut count = 0;
     let mut charts = 0;
@@ -493,22 +520,26 @@ fn main() -> Result<()> {
                 .filter(|(_, c)| c.kind != Kind::Accuracy)
                 .count();
 
+        let group = format!("{profile} · {}", suite.name());
+
         let cards = cards
             .iter_mut()
-            .map(|(title, card)| render_card(scenario(title).1, card))
+            .map(|(title, card)| render_card(scenario(title).1, card, &group, &mut summary))
             .collect::<Result<Vec<_>>>()?;
 
         groups.push(json!({"profile":profile,"suite":suite.name(),"cards":cards}));
     }
 
     let mut template = TinyTemplate::new();
+    template.add_template("summary", summary::TEMPLATE)?;
     template.add_template("index", include_str!("index.html.tt"))?;
 
     let page = template.render(
         "index",
         &json!({"groups":groups, "count":count, "charts":charts,
         "settings":settings, "system":system::info(), "oldest":system::date(oldest), "latest":system::date(latest),
-        "css":include_str!("style.css")}),
+        "css":include_str!("style.css"), "summary_css": summary::CSS,
+        "summary": summary.context("Lower is better for time per operation, allocations, bytes and peak memory. Timer accuracy uses absolute median, minimum and maximum errors and the early wake-up fraction. Criterion uses time only. Reciprocal throughput and confidence bounds are not scored. Each runtime needs all parameter values in the row.")}),
     )?;
 
     let output = home.join("arctic/index.html");

@@ -63,8 +63,12 @@ article {
     min-width: 0;
 }
 
-.machine {
+.scores {
     margin-top: -2rem;
+}
+
+.machine {
+    margin-top: 1rem;
 }
 
 .profiles {

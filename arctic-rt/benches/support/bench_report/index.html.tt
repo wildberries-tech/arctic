@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Arctic · Runtime benchmarks</title>
-  <style>{css | unescaped}</style>
+  <style>{css | unescaped}{summary_css | unescaped}</style>
 </head>
 <body id="top">
 <header><div class="wrap">
@@ -13,6 +13,7 @@
   <p>{count} measurements · {charts} charts · Result files: {oldest} — {latest} UTC</p>
 </div></header>
 <main class="wrap">
+  {{ call summary with summary }}
   <section class="machine">
     <h2>Report host</h2>
     <dl>{{ for item in system }}<div><dt>{item.name}</dt><dd>{item.value}</dd></div>{{ endfor }}</dl>
@@ -54,7 +55,7 @@
   <section id="group-{@index}">
     <div class="title"><h2>{group.suite}</h2><a class="profile-link" href="#profiles">{group.profile}</a><a href="#top">Top ↑</a></div>
       {{ for card in group.cards }}
-      <article>
+      <article id="{card.id}">
         <h3>{card.title}</h3>
         {{ if card.scoped }}
         <p><strong>arctic-scoped</strong> drops parked <code>spawn_scoped</code> handles synchronously. All other series, including <strong>arctic</strong>, measure <code>Abortable</code> cancellation followed by join.</p>

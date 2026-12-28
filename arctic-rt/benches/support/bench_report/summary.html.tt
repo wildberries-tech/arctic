@@ -1,0 +1,20 @@
+<section class="scores" id="summary">
+  <h2>Scenario scores</h2>
+  <p>Relative to each row · <strong>0 worst</strong> → <strong>100 best</strong> · 50 for an all-way tie. A dash means missing, failed, incomplete or no comparison.</p>
+  <div class="matrix"><table>
+    <thead><tr><th scope="col">Scenario</th>{{ for runtime in runtimes }}<th scope="col">{runtime}</th>{{ endfor }}</tr></thead>
+    <tbody>
+    {{ for row in rows }}
+      <tr><th scope="row"><a href="#{row.id}">{row.title}</a></th>
+      {{ for cell in row.cells }}
+        {{ if cell }}<td style="background:hsl({cell.hue} 72% 79%)">{cell.label}</td>{{ else }}<td>—</td>{{ endif }}
+      {{ endfor }}
+      </tr>
+    {{ endfor }}
+    </tbody>
+  </table></div>
+  <details><summary>How scores are calculated</summary>
+    <p>{metrics}</p>
+    <p>Each metric at each parameter value is scaled linearly from worst to best, then summed with equal weights. Constant metrics are ignored. The sum is rescaled to 0–100 within the row. Scores are not speedup percentages and cannot be compared across rows.</p>
+  </details>
+</section>
