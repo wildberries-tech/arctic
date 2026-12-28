@@ -1,5 +1,7 @@
 [machines.loadgen]
 ssh = "bench@client.example.org"
+# Required for one-way UDP flows.
+ip = "10.0.0.1"
 
 [machines.server]
 ssh = "bench@server.example.org"
@@ -78,5 +80,21 @@ port = 9004
 clients = 8
 requests_per_client = 10000
 timeout_ms = 100
+payload_bytes = [64, 512, 1200]
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+
+[scenarios.udp_send]
+enabled = true
+port = 9005
+datagrams = 100000
+drain_ms = 100
+payload_bytes = [64, 512, 1200]
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+
+[scenarios.udp_receive]
+enabled = true
+port = 9006
+datagrams = 100000
+drain_ms = 100
 payload_bytes = [64, 512, 1200]
 runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]

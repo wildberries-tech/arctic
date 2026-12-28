@@ -1,10 +1,11 @@
+use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use net_benches::{
-    ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, TcpServer, Traffic, UdpLoad,
-    UdpServer, Upstream,
+    ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, TcpServer, Traffic, UdpFlow,
+    UdpFlowServer, UdpLoad, UdpServer, Upstream,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -198,6 +199,20 @@ pub struct UdpEcho {
     runtimes: Vec<Runtime>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpStream {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    pub datagrams: u32,
+    pub drain_ms: u64,
+    #[serde(deserialize_with = "sizes")]
+    payload_bytes: Vec<usize>,
+    #[serde(default = "runtimes")]
+    runtimes: Vec<Runtime>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "scenario")]
 pub enum Scenario {
@@ -217,6 +232,10 @@ pub enum Scenario {
     Abrupt(TcpConnectionChurn),
     #[serde(rename = "udp_echo")]
     UdpEcho(UdpEcho),
+    #[serde(rename = "udp_send")]
+    UdpSend(UdpStream),
+    #[serde(rename = "udp_receive")]
+    UdpReceive(UdpStream),
 }
 
 fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Error> {
@@ -231,6 +250,8 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         tcp_idle: Option<TcpIdle>,
         tcp_abrupt: Option<TcpConnectionChurn>,
         udp_echo: Option<UdpEcho>,
+        udp_send: Option<UdpStream>,
+        udp_receive: Option<UdpStream>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -266,6 +287,14 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
 
     if let Some(udp) = sections.udp_echo.filter(|s| s.enabled) {
         runs.push(Scenario::UdpEcho(udp));
+    }
+
+    if let Some(send) = sections.udp_send.filter(|s| s.enabled) {
+        runs.push(Scenario::UdpSend(send));
+    }
+
+    if let Some(receive) = sections.udp_receive.filter(|s| s.enabled) {
+        runs.push(Scenario::UdpReceive(receive));
     }
 
     Ok(runs)
@@ -314,6 +343,93 @@ impl Config {
         }
 
         Ok(plans)
+    }
+
+    fn expand_flow<'a>(
+        &'a self,
+        run: usize,
+        spec: &UdpStream,
+        is_send: bool,
+        plans: &mut Vec<Plan<'a>>,
+    ) -> Result<()> {
+        let server = self.machines.server.endpoint(spec.port, Role::Server)?;
+        let loadgen = self.machines.loadgen.endpoint(spec.port, Role::Loadgen)?;
+        ensure!(server != loadgen, "UDP endpoints must be distinct");
+
+        ensure!(
+            server.is_ipv4() == loadgen.is_ipv4(),
+            "UDP address families must match"
+        );
+
+        ensure!(
+            (1..=100_000_000).contains(&spec.datagrams),
+            "datagrams must be 1..=100000000"
+        );
+
+        ensure!(
+            (1..=60000).contains(&spec.drain_ms),
+            "drain_ms must be 1..=60000"
+        );
+
+        validate_list(&spec.runtimes, "runtime")?;
+        validate_list(&spec.payload_bytes, "UDP payload size")?;
+        let tags = RandomState::new();
+
+        for &payload_bytes in &spec.payload_bytes {
+            ensure!(
+                (8..=65507).contains(&payload_bytes),
+                "UDP payload_bytes must be 8..=65507"
+            );
+
+            for &runtime in &spec.runtimes {
+                let flow = UdpFlow {
+                    local: server,
+                    peer: loadgen,
+                    is_sender: is_send,
+                    datagrams: spec.datagrams,
+                    payload_bytes,
+                    tag: tags.hash_one(plans.len()) as u32,
+                };
+
+                let server_worker = Worker {
+                    role: Role::Server,
+                    machine: &self.machines.server,
+                    binary: "udp-flow-server",
+                    params: json!(UdpFlowServer { runtime, flow }),
+                };
+
+                let client = Worker {
+                    role: Role::Loadgen,
+                    machine: &self.machines.loadgen,
+                    binary: "udp-flow-loadgen",
+                    params: json!(UdpFlow {
+                        local: loadgen,
+                        peer: server,
+                        is_sender: !is_send,
+                        ..flow
+                    }),
+                };
+
+                let (driver, receiver) = if is_send {
+                    (server_worker, client)
+                } else {
+                    (client, server_worker)
+                };
+
+                plans.push(Plan {
+                    run,
+                    runtime,
+                    payload_bytes,
+                    profile: None,
+                    half_close: None,
+                    idle_ms: None,
+                    services: vec![receiver],
+                    driver,
+                });
+            }
+        }
+
+        Ok(())
     }
 
     fn expand_udp<'a>(
@@ -396,6 +512,8 @@ impl Config {
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
         let (port, connections, iterations, runtimes) = match scenario {
+            Scenario::UdpSend(spec) => return self.expand_flow(run, spec, true, plans),
+            Scenario::UdpReceive(spec) => return self.expand_flow(run, spec, false, plans),
             Scenario::UdpEcho(spec) => return self.expand_udp(run, spec, plans),
             Scenario::Echo(s) | Scenario::Streaming(s) => (
                 s.port,
@@ -541,7 +659,9 @@ impl Config {
             };
 
         match scenario {
-            Scenario::UdpEcho(spec) => return self.expand_udp(run, spec, plans),
+            Scenario::UdpEcho(_) | Scenario::UdpSend(_) | Scenario::UdpReceive(_) => {
+                anyhow::bail!("UDP scenario reached TCP planner")
+            }
             Scenario::Echo(echo) | Scenario::Streaming(echo) => {
                 validate_list(&echo.payload_bytes, "payload size")?;
 
@@ -661,6 +781,8 @@ mod tests {
         input["scenarios"]["tcp_idle"]["enabled"] = false.into();
         input["scenarios"]["tcp_abrupt"]["enabled"] = false.into();
         input["scenarios"]["udp_echo"]["enabled"] = false.into();
+        input["scenarios"]["udp_send"]["enabled"] = false.into();
+        input["scenarios"]["udp_receive"]["enabled"] = false.into();
         let mut config: Config = input.try_into().expect("valid echo config");
         config.machines.upstream = None;
 
@@ -682,7 +804,7 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 147);
+        assert_eq!(plans.len(), 189);
         let echo = &plans[0];
 
         for plan in &plans[42..84] {
@@ -715,6 +837,9 @@ mod tests {
     #[test_case("payload_bytes = 64", "payload_bytes = 0"; "empty abrupt echo")]
     #[test_case("[64, 512, 1200]", "7"; "missing UDP header")]
     #[test_case("[64, 512, 1200]", "65508"; "oversized UDP datagram")]
+    #[test_case("drain_ms = 100", "drain_ms = 0"; "no UDP drain")]
+    #[test_case("datagrams = 100000", "datagrams = 0"; "empty UDP flow")]
+    #[test_case("10.0.0.1", "10.0.0.2"; "identical UDP endpoints")]
     #[test_case("timeout_ms = 100", "timeout_ms = 0"; "no UDP timeout")]
     #[test_case("idle_ms = 5000", "idle_ms = 0"; "no idle time")]
     #[test_case("connections = 1000", "connections = 0"; "no idle sockets")]

@@ -23,7 +23,7 @@ measurements and writes the HTML report before returning a nonzero exit status.
 
 ## Machines and scenarios
 
-One file defines the machines for the whole suite. `[machines.loadgen]` generates traffic and
+One file defines the machines for the whole suite. `[machines.loadgen]` generates or receives traffic and
 `[machines.server]` runs the TCP and UDP servers and the TCP proxy. `[machines.upstream]` is required
 only when the proxy scenario is enabled. The section name assigns the role.
 
@@ -35,12 +35,13 @@ only when the proxy scenario is enabled. The section name assigns the role.
   and the load generator connects to it directly. Allow the configured TCP port between machines.
   Use a private test network: the echo service does not authenticate clients.
 - Configure workloads independently in `[scenarios.tcp_echo]`, `[scenarios.tcp_streaming]`,
-  `[scenarios.tcp_proxy]`, `[scenarios.tcp_connection_churn]`, `[scenarios.tcp_half_close]`
-    `[scenarios.tcp_idle]`, `[scenarios.tcp_abrupt]` and `[scenarios.udp_echo]`.
+  `[scenarios.tcp_proxy]`, `[scenarios.tcp_connection_churn]`, `[scenarios.tcp_half_close]`,
+  `[scenarios.tcp_idle]`, `[scenarios.tcp_abrupt]`, `[scenarios.udp_echo]`, `[scenarios.udp_send]`
+  and `[scenarios.udp_receive]`.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
   At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
-  churn, half-close, idle, abrupt connections and UDP echo in that order, producing 147 measurements in
-  one report. The runner validates the configuration before building.
+  churn, half-close, idle, abrupt connections, UDP echo, UDP send and UDP receive in that order,
+  producing 189 measurements in one report. The runner validates the configuration before building.
 - Remote hosts need a POSIX-compatible login shell, standard Linux utilities
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
   for Arctic, Tokio Uring, Monoio, Glommio and Compio. Ensure file descriptor and thread limits
@@ -207,9 +208,33 @@ and round-trip loss percentage. Timeouts reduce throughput. Loss does not distin
 request from a dropped or delayed reply. JSON also includes maximum RTT, sent, received, lost and
 stale counts, and the server's completed echo count.
 
+## One-way UDP send and receive
+
+The direction is relative to the runtime under test on `server`. In `[scenarios.udp_send]` the
+server sends and the load generator receives. In `[scenarios.udp_receive]` the load generator sends
+and the server receives. Both machines need distinct `ip` addresses of the same family. Each binds
+the configured UDP `port` on its own address and connects to the other endpoint. Allow traffic in
+the selected direction. The load generator always uses a single blocking socket. The server uses
+one asynchronous socket with the same matched profile as UDP echo.
+
+The orchestrator starts the receiver first. The sender submits `datagrams` consecutive packets
+without pacing, acknowledgements or retries. Each packet includes a four-byte run tag and a
+four-byte sequence number. The receiver counts each sequence number once, even out of order.
+After the sender finishes, the orchestrator waits `drain_ms` before stopping the receiver over
+SSH. No end marker needs to survive UDP loss. The example uses 100,000 datagrams and 100 ms
+per drain. `datagrams` accepts 1 to 100,000,000 and `drain_ms` accepts 1 to 60,000. Payload sizes
+follow the same limits as UDP echo.
+
+Sent/s measures successful local sends. Delivered/s and delivered MiB/s count unique packets over
+the longer of the send interval and the time between the first and last unique receive. The idle
+part of the drain does not affect rates. The clocks need not be synchronized. Loss is the fraction
+of sent packets not delivered by shutdown. A run with no deliveries fails. JSON includes both local
+durations, counts, duplicates and a combined summary. Both hosts and the network can limit delivery.
+
 ## Local checks
 
 Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming, 42 proxy,
-7 connection churn, 21 half-close, 7 idle, 7 abrupt connection and 21 UDP echo measurements.
+7 connection churn, 21 half-close, 7 idle, 7 abrupt connection, 21 UDP echo, 21 UDP send and
+21 UDP receive measurements.
 The integration test substitutes native binaries and local pipes for the cross-build and SSH
 transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.

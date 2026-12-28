@@ -149,6 +149,26 @@ pub struct EchoLoad {
     pub traffic: Option<Traffic>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct UdpFlow {
+    pub local: SocketAddr,
+    pub peer: SocketAddr,
+    pub payload_bytes: usize,
+    pub datagrams: u32,
+    pub tag: u32,
+    pub is_sender: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UdpFlowServer {
+    pub runtime: Runtime,
+    #[serde(flatten)]
+    pub flow: UdpFlow,
+}
+
+#[cfg(feature = "workers")]
+pub mod udp_flow;
+
 #[cfg(feature = "workers")]
 pub mod traffic;
 

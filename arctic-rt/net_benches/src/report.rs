@@ -4,15 +4,21 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use net_benches::{ProxyProfile, Runtime};
 use plotters::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tinytemplate::TinyTemplate;
 
 use crate::scenario::{Config, Plan, Scenario};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Metrics {
+    UdpFlow {
+        sent_per_s: f64,
+        delivered_per_s: f64,
+        delivered_bytes_per_s: f64,
+        loss_percent: f64,
+    },
     UdpEcho {
         replies_per_s: f64,
         payload_bytes_per_s_each_way: f64,
@@ -55,6 +61,44 @@ pub enum Metrics {
         download_bytes_per_s: f64,
         elapsed_s: f64,
     },
+}
+
+pub fn udp_flow(reports: &Value, expected: u32, size: usize) -> Result<Metrics> {
+    let sender = &reports[0]["metrics"];
+    let receiver = &reports[1]["metrics"];
+    let sent = sender["sent"].as_u64().context("missing UDP send count")?;
+
+    let received = receiver["received"]
+        .as_u64()
+        .context("missing UDP receive count")?;
+
+    let send_s = sender["send_s"]
+        .as_f64()
+        .context("missing UDP send duration")?;
+
+    let receive_s = receiver["receive_s"]
+        .as_f64()
+        .context("missing UDP receive duration")?;
+
+    anyhow::ensure!(
+        sent == u64::from(expected) && send_s > 0.,
+        "incomplete UDP send"
+    );
+
+    anyhow::ensure!(
+        received > 0 && received <= sent,
+        "invalid UDP delivery count {received}/{sent}"
+    );
+
+    // Compare local durations, never timestamps from different machines.
+    let delivered_per_s = received as f64 / send_s.max(receive_s);
+
+    Ok(Metrics::UdpFlow {
+        sent_per_s: sent as f64 / send_s,
+        delivered_per_s,
+        delivered_bytes_per_s: delivered_per_s * size as f64,
+        loss_percent: (sent - received) as f64 * 100. / sent as f64,
+    })
 }
 
 impl Metrics {
@@ -163,6 +207,17 @@ impl Metrics {
         const MIB: f64 = 1048576.;
 
         match *self {
+            Self::UdpFlow {
+                sent_per_s,
+                delivered_per_s,
+                delivered_bytes_per_s,
+                loss_percent,
+            } => [
+                sent_per_s,
+                delivered_per_s,
+                delivered_bytes_per_s / MIB,
+                loss_percent,
+            ],
             Self::UdpEcho {
                 replies_per_s,
                 payload_bytes_per_s_each_way,
@@ -351,6 +406,8 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
         let name = match scenario {
             Scenario::UdpEcho(_) => "UDP echo",
+            Scenario::UdpSend(_) => "UDP send",
+            Scenario::UdpReceive(_) => "UDP receive",
             Scenario::Echo(_) => "TCP echo",
             Scenario::Streaming(_) => "TCP streaming",
             Scenario::Proxy(_) => "TCP proxy",
@@ -374,7 +431,20 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 
         let is_udp = matches!(scenario, Scenario::UdpEcho(_));
 
-        let titles = if is_udp {
+        let flow = match scenario {
+            Scenario::UdpSend(_) => Some("server → loadgen"),
+            Scenario::UdpReceive(_) => Some("loadgen → server"),
+            _ => None,
+        };
+
+        let titles = if flow.is_some() {
+            [
+                "Sent/s ↑",
+                "Delivered/s ↑",
+                "Delivered MiB/s ↑",
+                "Loss (%) ↓",
+            ]
+        } else if is_udp {
             [
                 "Replies/s ↑",
                 "MiB/s per direction ↑",
@@ -457,7 +527,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),
-            "idle_ms": plan.idle_ms, "abrupt": is_abrupt, "udp": is_udp,
+            "idle_ms": plan.idle_ms, "abrupt": is_abrupt, "udp": is_udp, "flow": flow,
             "cycles": plan.driver.params["cycles_per_client"], "half_close": plan.half_close.is_some(),
             "plots": plots, "rows": data, "titles": titles,
         }));
@@ -474,6 +544,18 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_rates_distinguish_sent_and_delivered_packets() -> Result<()> {
+        let reports = json!([
+            {"metrics": {"sent": 100, "send_s": 1.}},
+            {"metrics": {"received": 80, "receive_s": 2., "duplicates": 5}}
+        ]);
+
+        let rates = udp_flow(&reports, 100, 1024)?.values();
+        assert_eq!(rates, [100., 40., 40. / 1024., 20.]);
+        Ok(())
+    }
 
     #[test]
     fn graceful_close_is_not_a_reset() -> Result<()> {
@@ -512,6 +594,8 @@ mod tests {
         input["scenarios"]["tcp_idle"]["enabled"] = false.into();
         input["scenarios"]["tcp_abrupt"]["enabled"] = false.into();
         input["scenarios"]["udp_echo"]["enabled"] = false.into();
+        input["scenarios"]["udp_send"]["enabled"] = false.into();
+        input["scenarios"]["udp_receive"]["enabled"] = false.into();
         input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
         input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
         let config: Config = input.try_into()?;

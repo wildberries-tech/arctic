@@ -15,6 +15,9 @@
   {{ for section in sections }}
   <section>
     <h2>Run {section.number} · {section.name}{{ if section.profile }} / {section.profile}{{ endif }} · {section.size}</h2>
+    {{ if section.flow }}
+    <p>{section.flow} · {section.run.datagrams} datagrams · {section.run.drain_ms} ms drain · no acknowledgements</p>
+    {{ else }}
     {{ if section.udp }}
     <p>loadgen → server · {section.run.clients} UDP clients × {section.run.requests_per_client} datagrams · {section.run.timeout_ms} ms timeout · no retries</p>
     {{ else }}
@@ -27,6 +30,7 @@
     {{ if section.half_close }}<p>TTFB starts after the client shuts down writes. Responses begin only after EOF.</p>{{ endif }}
     {{ else }}
     <p>loadgen → server{{ if section.profile }} → upstream{{ endif }} · {section.run.connections} connections × {section.run.requests_per_connection} {{ if section.streaming }}chunks per active direction{{ else }}requests{{ endif }}</p>
+    {{ endif }}
     {{ endif }}
     {{ endif }}
     {{ endif }}

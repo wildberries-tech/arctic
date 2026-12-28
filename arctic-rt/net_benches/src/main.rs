@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::remote::Session;
 use crate::report::{Measurement, Metrics};
-use crate::scenario::{Config, Plan, Worker};
+use crate::scenario::{Config, Plan, Scenario, Worker};
 
 fn build(plans: &[Plan<'_>]) -> Result<BTreeMap<String, PathBuf>> {
     let mut binaries = BTreeSet::new();
@@ -57,7 +57,11 @@ fn build(plans: &[Plan<'_>]) -> Result<BTreeMap<String, PathBuf>> {
     Ok(paths)
 }
 
-fn execute(plan: &Plan<'_>, paths: &BTreeMap<String, PathBuf>) -> Result<Value> {
+fn execute(
+    plan: &Plan<'_>,
+    scenario: &Scenario,
+    paths: &BTreeMap<String, PathBuf>,
+) -> Result<Value> {
     let start = |worker: &Worker<'_>| {
         let path = paths
             .get(worker.binary)
@@ -92,6 +96,11 @@ fn execute(plan: &Plan<'_>, paths: &BTreeMap<String, PathBuf>) -> Result<Value> 
     }
 
     let mut reports = vec![driver.finish()?];
+
+    if let Scenario::UdpSend(spec) | Scenario::UdpReceive(spec) = scenario {
+        // UDP has no EOF. Leave the receiver running for packets still in flight.
+        thread::sleep(Duration::from_millis(spec.drain_ms));
+    }
 
     while let Some(service) = services.pop() {
         reports.push(service.stop()?);
@@ -151,10 +160,21 @@ fn main() -> Result<()> {
             "driver_parameters": plan.driver.params,
         });
 
-        let result = execute(plan, &paths)
+        let scenario = &config.runs[plan.run];
+
+        let result = execute(plan, scenario, &paths)
             .and_then(|reports| {
                 report["reports"] = reports;
-                Metrics::read(&report["reports"], &config.runs[plan.run])
+
+                if let Scenario::UdpSend(spec) | Scenario::UdpReceive(spec) = scenario {
+                    let summary =
+                        report::udp_flow(&report["reports"], spec.datagrams, plan.payload_bytes)?;
+
+                    report["summary"] = json!(summary);
+                    return Ok(summary);
+                }
+
+                Metrics::read(&report["reports"], scenario)
             })
             .map_err(|error| format!("{error:#}"));
 

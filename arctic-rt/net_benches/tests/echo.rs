@@ -1,4 +1,4 @@
-//! Substitute native binaries and local pipes for Cargo and SSH. All TCP traffic is real.
+//! Substitute native binaries and local pipes for Cargo and SSH. All TCP and UDP traffic is real.
 
 #![cfg(feature = "workers")]
 
@@ -26,6 +26,8 @@ printf '{"target":{"name":"tcp-churn-loadgen"},"executable":"%s"}\n' "$CHURN"
 printf '{"target":{"name":"tcp-idle-loadgen"},"executable":"%s"}\n' "$IDLE"
 printf '{"target":{"name":"udp-echo-loadgen"},"executable":"%s"}\n' "$UDP_LOADGEN"
 printf '{"target":{"name":"udp-echo-server"},"executable":"%s"}\n' "$UDP_SERVER"
+printf '{"target":{"name":"udp-flow-loadgen"},"executable":"%s"}\n' "$FLOW_LOADGEN"
+printf '{"target":{"name":"udp-flow-server"},"executable":"%s"}\n' "$FLOW_SERVER"
 "#,
         ),
         (
@@ -49,6 +51,7 @@ exec sh -c "$1"
 
     let mut config: toml::Table = toml::from_str(include_str!("../example.toml"))?;
     config["machines"]["server"]["ip"] = "127.0.0.1".into();
+    config["machines"]["loadgen"]["ip"] = "127.0.0.3".into();
     config["machines"]["upstream"]["ip"] = "127.0.0.2".into();
 
     for name in ["tcp_echo", "tcp_streaming", "tcp_proxy"] {
@@ -81,6 +84,14 @@ exec sh -c "$1"
     udp["port"] = i64::from(udp_port).into();
     udp["requests_per_client"] = 10.into();
     udp["timeout_ms"] = 1000.into();
+
+    for name in ["udp_send", "udp_receive"] {
+        let flow = &mut config["scenarios"][name];
+        flow["port"] = i64::from(udp_port).into();
+        flow["datagrams"] = 32.into();
+        flow["drain_ms"] = 25.into();
+    }
+
     fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
@@ -93,6 +104,8 @@ exec sh -c "$1"
         .env("IDLE", env!("CARGO_BIN_EXE_tcp-idle-loadgen"))
         .env("UDP_LOADGEN", env!("CARGO_BIN_EXE_udp-echo-loadgen"))
         .env("UDP_SERVER", env!("CARGO_BIN_EXE_udp-echo-server"))
+        .env("FLOW_LOADGEN", env!("CARGO_BIN_EXE_udp-flow-loadgen"))
+        .env("FLOW_SERVER", env!("CARGO_BIN_EXE_udp-flow-server"))
         .args(["test.toml", "reports"])
         .output()?;
 
@@ -105,8 +118,11 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
-    assert_eq!(html.matches("<svg").count(), 84);
-    assert_eq!(html.matches("<section>").count(), 21);
+    assert_eq!(html.matches("<svg").count(), 108);
+    assert_eq!(html.matches("<section>").count(), 27);
+    assert_eq!(html.matches("UDP send").count(), 3);
+    assert_eq!(html.matches("UDP receive").count(), 3);
+    assert!(html.contains("Delivered MiB/s"));
     assert_eq!(html.matches("UDP echo").count(), 3);
     assert!(html.contains("Loss (%)"));
     assert!(html.contains("TCP abrupt connections"));
@@ -285,6 +301,34 @@ exec sh -c "$1"
         assert_eq!(driver["lost"], 0);
         assert_eq!(roles[1]["metrics"]["echoed"], 80);
         assert!(html.contains(&file));
+    }
+
+    let flows = [
+        (148, "udp_send", "server", "loadgen"),
+        (169, "udp_receive", "loadgen", "server"),
+    ];
+
+    for (first, scenario, source, destination) in flows {
+        for i in 0..21 {
+            let file = format!("{:03}.json", first + i);
+            let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
+
+            let roles = report["reports"]
+                .as_array()
+                .context("missing UDP flow roles")?;
+
+            let size = [64, 512, 1200][i / 7];
+            assert_eq!(report["run"]["scenario"], scenario);
+            assert_eq!(report["driver_parameters"]["payload_bytes"], size);
+            assert_eq!(roles.len(), 2);
+            assert_eq!(roles[0]["role"], source);
+            assert_eq!(roles[1]["role"], destination);
+            assert_eq!(roles[0]["metrics"]["sent"], 32);
+            assert_eq!(roles[1]["metrics"]["received"], 32);
+            assert_eq!(roles[1]["metrics"]["duplicates"], 0);
+            assert_eq!(report["summary"]["loss_percent"], 0.);
+            assert!(html.contains(&file));
+        }
     }
 
     fs::remove_dir_all(dir)?;
