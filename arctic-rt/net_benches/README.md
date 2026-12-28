@@ -156,6 +156,18 @@ to ordinary provided buffers, the worker reports an error instead of timing the 
 Set `connections` to 1–64, `requests_per_connection` to at least 2, `buffer_bytes` to 2–1048576
 and `payload_bytes` to one or more positive message sizes smaller than the buffer. The example
 uses 64, 512 and 4096 B requests with a 16 KiB buffer. A message can span multiple receives.
+
+## Arctic io_uring features · TCP fixed buffers
+
+Enable `[scenarios.tcp_fixed_buffers]` to compare `Op::read` and `Op::write` on a reusable
+`Vec<u8>` (`plain`) with `Op::read_fixed` and `Op::write_fixed` (`fixed`). Both modes use
+one buffer per TCP connection and the same echo loop. Each client verifies the reply before
+sending its next request. This measures steady-state echo, not registration cost or zero-copy send.
+
+The server registers the fixed pool before reporting READY. Allow enough locked memory for
+`connections × buffer_bytes` rounded up to pages. Registration failures do not fall back to plain I/O.
+The settings have the same limits as TCP receive buffers except that messages can fill the entire
+buffer. The example uses 4, 8 and 16 KiB requests with a 16 KiB buffer.
 The report shows receive submissions, nonempty reads and `ENOBUFS` retries. Submissions include
 the final EOF read on each stream.
 

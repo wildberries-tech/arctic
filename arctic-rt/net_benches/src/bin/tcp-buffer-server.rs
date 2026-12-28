@@ -1,4 +1,4 @@
-//! Single-shot TCP echo using Arctic's ordinary and provided receive buffers.
+//! Single-shot TCP echo using ordinary, provided or fixed buffers.
 
 #[path = "../../../benches/support/profile.rs"]
 mod profile;
@@ -10,11 +10,11 @@ use std::process;
 use std::thread::Builder;
 
 use anyhow::{Context, Result, ensure};
-use arctic_rt::acquire_provided_group;
-use arctic_rt::buffer::{BufferView, SliceTrait};
+use arctic_rt::buffer::{BufferView, Slice, SliceTrait};
 use arctic_rt::io::traits::{Device, SocketDevice};
 use arctic_rt::io::{SharedFd, TcpListener};
-use arctic_rt::op::Op;
+use arctic_rt::op::{Op, Operation};
+use arctic_rt::{acquire_fixed_buffer, acquire_provided_group};
 use net_benches::{ARCTIC_BACKLOG, BufferMode, BufferServer, parameters, sockets};
 use serde_json::json;
 
@@ -55,11 +55,15 @@ async fn verify_incremental(buffer_bytes: usize) -> Result<()> {
     Ok(())
 }
 
-async fn echo<B: BufferView>(fd: &SharedFd, buffer: B, len: usize) -> Result<B> {
+async fn echo<B, W>(buffer: B, len: usize, write: impl Fn(Slice<B>) -> Op<W>) -> Result<B>
+where
+    B: BufferView,
+    W: Operation<Output = (io::Result<usize>, Slice<B>)>,
+{
     let mut pending = buffer.slice(..len)?;
 
     while !pending.is_empty() {
-        let (result, returned) = Op::send(fd, pending, libc::MSG_NOSIGNAL).await?;
+        let (result, returned) = write(pending).await?;
         let sent = result?;
         ensure!(sent > 0, "send made no progress");
         pending = returned.slice(sent..)?;
@@ -68,47 +72,84 @@ async fn echo<B: BufferView>(fd: &SharedFd, buffer: B, len: usize) -> Result<B> 
     Ok(pending.into_inner())
 }
 
-async fn receive(fd: SharedFd, server: BufferServer) -> Result<Counts> {
+async fn reusable<B, R, W>(
+    mut buffer: B,
+    read: impl Fn(B) -> Op<R>,
+    write: impl Fn(Slice<B>) -> Op<W>,
+) -> Result<Counts>
+where
+    B: BufferView,
+    R: Operation<Output = (io::Result<usize>, B)>,
+    W: Operation<Output = (io::Result<usize>, Slice<B>)>,
+{
     let mut counts = Counts::default();
 
-    let mut plain = match server.mode {
-        BufferMode::Plain => vec![0; server.buffer_bytes],
-        BufferMode::Provided => Vec::new(),
-    };
+    loop {
+        let (result, returned) = read(buffer).await?;
+        let n = result?;
+
+        if n == 0 {
+            return Ok(counts);
+        }
+
+        buffer = echo(returned, n, &write).await?;
+        counts.reads += 1;
+        counts.bytes += n as u64;
+    }
+}
+
+async fn provided(fd: &SharedFd, buffer_bytes: usize) -> Result<Counts> {
+    let mut counts = Counts::default();
 
     loop {
-        let n = match server.mode {
-            BufferMode::Plain => {
-                let (result, buffer) = Op::recv(&fd, plain, 0).await?;
-                let n = result?;
-                plain = echo(&fd, buffer, n).await?;
-                n
+        let group = acquire_provided_group(buffer_bytes)?;
+
+        let (n, view) = match Op::recv_provided(fd, group).await? {
+            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                counts.exhausted += 1;
+                continue;
             }
-            BufferMode::Provided => {
-                let group = acquire_provided_group(server.buffer_bytes)?;
-
-                let (n, view) = match Op::recv_provided(&fd, group).await? {
-                    Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                        counts.exhausted += 1;
-                        continue;
-                    }
-                    result => result?,
-                };
-
-                if n > 0 {
-                    echo(&fd, view.context("missing provided buffer")?, n).await?;
-                }
-
-                n
-            }
+            result => result?,
         };
 
         if n == 0 {
             return Ok(counts);
         }
 
+        let buffer = view.context("missing provided buffer")?;
+        echo(buffer, n, |buf| Op::send(fd, buf, libc::MSG_NOSIGNAL)).await?;
         counts.reads += 1;
         counts.bytes += n as u64;
+    }
+}
+
+async fn receive(fd: SharedFd, server: BufferServer) -> Result<Counts> {
+    match server.mode {
+        BufferMode::Provided => provided(&fd, server.buffer_bytes).await,
+        BufferMode::Plain => {
+            reusable(
+                vec![0; server.buffer_bytes],
+                |buf| Op::recv(&fd, buf, 0),
+                |buf| Op::send(&fd, buf, libc::MSG_NOSIGNAL),
+            )
+            .await
+        }
+        BufferMode::PlainReadWrite => {
+            reusable(
+                vec![0; server.buffer_bytes],
+                |buf| Op::read(&fd, buf, 0),
+                |buf| Op::write(&fd, buf, 0),
+            )
+            .await
+        }
+        BufferMode::Fixed => {
+            reusable(
+                acquire_fixed_buffer()?,
+                |buf| Op::read_fixed(&fd, buf, 0),
+                |buf| Op::write_fixed(&fd, buf, 0),
+            )
+            .await
+        }
     }
 }
 
@@ -154,14 +195,20 @@ async fn run(server: BufferServer) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let server = parameters()?;
+    let server: BufferServer = parameters()?;
 
     Builder::new().spawn(|| {
         let _ = io::stdin().read(&mut [0]);
         process::exit(1);
     })?;
 
-    let result = Profile::Matched.arctic().build()?.block_on(run(server))?;
+    let mut builder = Profile::Matched.arctic();
+
+    if server.mode == BufferMode::Fixed {
+        builder = builder.fixed_buffers(server.connections, server.buffer_bytes);
+    }
+
+    let result = builder.build()?.block_on(run(server))?;
 
     if let Err(error) = result {
         let report = json!({"error": format!("{error:#}")});

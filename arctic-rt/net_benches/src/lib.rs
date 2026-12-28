@@ -256,14 +256,16 @@ pub fn client_address(mut address: SocketAddr, index: usize) -> Result<SocketAdd
 pub enum BufferMode {
     Plain,
     Provided,
+    PlainReadWrite,
+    Fixed,
 }
 
 impl BufferMode {
     pub fn name(self) -> &'static str {
         match self {
-            Self::Plain => "plain",
-
+            Self::Plain | Self::PlainReadWrite => "plain",
             Self::Provided => "provided",
+            Self::Fixed => "fixed",
         }
     }
 }

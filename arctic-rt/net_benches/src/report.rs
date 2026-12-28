@@ -493,7 +493,7 @@ fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
                 Some(
                     Feature::Send(SendMode::Send)
                     | Feature::Recv
-                    | Feature::Buffer(BufferMode::Plain),
+                    | Feature::Buffer(BufferMode::Plain | BufferMode::PlainReadWrite),
                 ) => RGBColor(95, 112, 130),
 
                 _ => color(plan.runtime),
@@ -589,6 +589,7 @@ fn render(
         let name = match scenario {
             Scenario::SendZc(_) => "TCP send vs send_zc",
             Scenario::ProvidedBuffers(_) => "TCP receive buffers",
+            Scenario::FixedBuffers(_) => "TCP fixed buffers",
             Scenario::TcpMulti(_) => "TCP recv + send vs recv_multi + send",
             Scenario::UdpMulti(_) => "UDP recv + send vs recv_multi + send",
             Scenario::UdpEcho(_) => "UDP echo",
@@ -606,7 +607,8 @@ fn render(
 
         let is_abrupt = matches!(scenario, Scenario::Abrupt(_));
         let is_send = matches!(scenario, Scenario::SendZc(_));
-        let is_buffers = matches!(scenario, Scenario::ProvidedBuffers(_));
+        let is_fixed = matches!(scenario, Scenario::FixedBuffers(_));
+        let is_buffers = is_fixed || matches!(scenario, Scenario::ProvidedBuffers(_));
         let is_churn = is_abrupt || matches!(scenario, Scenario::ConnectionChurn(_));
         let is_streaming_echo = matches!(scenario, Scenario::Streaming(_) | Scenario::TcpMulti(_));
 
@@ -775,7 +777,7 @@ fn render(
 
         sections.push(json!({
             "changes": changes.join(" · "), "send": is_send, "buffers": is_buffers, "multi": is_feature && !is_send && !is_buffers,
-            "receive_counters": is_feature && !is_send,
+            "fixed": is_fixed, "receive_counters": is_feature && !is_send,
             "id": id, "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),

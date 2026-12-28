@@ -263,7 +263,7 @@ pub struct UdpMulti {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProvidedBuffers {
+pub struct TcpBuffers {
     #[serde(default = "enabled")]
     enabled: bool,
     port: u16,
@@ -306,7 +306,9 @@ pub enum Scenario {
     #[serde(rename = "udp_recv_multi")]
     UdpMulti(UdpMulti),
     #[serde(rename = "tcp_provided_buffers")]
-    ProvidedBuffers(ProvidedBuffers),
+    ProvidedBuffers(TcpBuffers),
+    #[serde(rename = "tcp_fixed_buffers")]
+    FixedBuffers(TcpBuffers),
 }
 
 impl Scenario {
@@ -340,7 +342,8 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         send_zc: Option<SendZc>,
         tcp_recv_multi: Option<TcpMulti>,
         udp_recv_multi: Option<UdpMulti>,
-        tcp_provided_buffers: Option<ProvidedBuffers>,
+        tcp_provided_buffers: Option<TcpBuffers>,
+        tcp_fixed_buffers: Option<TcpBuffers>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -404,6 +407,10 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
 
     if let Some(spec) = sections.tcp_provided_buffers.filter(|s| s.enabled) {
         runs.push(Scenario::ProvidedBuffers(spec));
+    }
+
+    if let Some(spec) = sections.tcp_fixed_buffers.filter(|s| s.enabled) {
+        runs.push(Scenario::FixedBuffers(spec));
     }
 
     Ok(runs)
@@ -545,7 +552,8 @@ impl Config {
     fn expand_buffers<'a>(
         &'a self,
         run: usize,
-        spec: &ProvidedBuffers,
+        spec: &TcpBuffers,
+        modes: [BufferMode; 2],
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
         let address = self.machines.server.endpoint(spec.port, Role::Server)?;
@@ -571,9 +579,16 @@ impl Config {
 
         for &payload_bytes in &spec.payload_bytes {
             ensure!(
-                (1..buffer_bytes).contains(&payload_bytes),
-                "messages must be nonempty and smaller than buffer_bytes"
+                (1..=buffer_bytes).contains(&payload_bytes),
+                "messages must be nonempty and fit in buffer_bytes"
             );
+
+            if modes.contains(&BufferMode::Provided) {
+                ensure!(
+                    payload_bytes < buffer_bytes,
+                    "no room for incremental reads"
+                );
+            }
 
             let load = EchoLoad {
                 address,
@@ -584,7 +599,7 @@ impl Config {
                 traffic: None,
             };
 
-            for mode in [BufferMode::Plain, BufferMode::Provided] {
+            for mode in modes {
                 let server = BufferServer {
                     address,
                     connections,
@@ -949,7 +964,14 @@ impl Config {
             Scenario::TcpMulti(_) | Scenario::UdpMulti(_) => {
                 return self.expand_multi(run, scenario, plans);
             }
-            Scenario::ProvidedBuffers(spec) => return self.expand_buffers(run, spec, plans),
+            Scenario::ProvidedBuffers(spec) => {
+                let modes = [BufferMode::Plain, BufferMode::Provided];
+                return self.expand_buffers(run, spec, modes, plans);
+            }
+            Scenario::FixedBuffers(spec) => {
+                let modes = [BufferMode::PlainReadWrite, BufferMode::Fixed];
+                return self.expand_buffers(run, spec, modes, plans);
+            }
             Scenario::SendZc(spec) => return self.expand_send(run, spec, plans),
             Scenario::UdpEcho(spec) => return self.expand_udp(run, spec, plans),
             Scenario::Echo(s) | Scenario::Streaming(s) => (
@@ -1104,6 +1126,7 @@ impl Config {
             | Scenario::TcpMulti(_)
             | Scenario::UdpMulti(_)
             | Scenario::ProvidedBuffers(_)
+            | Scenario::FixedBuffers(_)
             | Scenario::SendZc(_) => {
                 anyhow::bail!("unexpected scenario in TCP runtime planner")
             }
@@ -1239,6 +1262,8 @@ mod tests {
         assert_eq!(plans[0].driver.params["streaming_echo"], is_streaming);
     }
 
+    #[test_case("tcp_fixed_buffers", "payload_bytes", 16385; "oversized fixed payload")]
+    #[test_case("tcp_fixed_buffers", "connections", 0; "empty fixed pool")]
     #[test_case("tcp_provided_buffers", "buffer_bytes", 0; "empty receive buffer")]
     #[test_case("tcp_provided_buffers", "payload_bytes", 16384; "no room for incremental reads")]
     #[test_case("tcp_provided_buffers", "requests_per_connection", 1; "no buffer reuse")]

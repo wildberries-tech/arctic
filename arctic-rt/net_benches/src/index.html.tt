@@ -76,8 +76,12 @@
     <p>Only receive changes. Both modes echo with ordinary send. A depleted buffer group ends the multishot request and triggers a new submission.</p>
     {{ endif }}
     {{ if section.buffers }}
+    {{ if section.fixed }}
+    <p>Single-shot TCP echo · one reusable {section.run.buffer_bytes} B buffer per connection · one outstanding request per client. Plain uses read/write. Fixed uses read_fixed/write_fixed with a pool registered before traffic starts.</p>
+    {{ else }}
     <p>Single-shot TCP echo · {section.run.buffer_bytes} B receive buffers · one outstanding request per client. Arctic uses recv with a reusable buffer or recv_provided with incremental buffers. Both paths use ordinary send.</p>
     <p>The provided worker checks for two simultaneous views of one buffer before starting traffic.</p>
+    {{ endif }}
     {{ endif }}
     {{ if section.changes }}<p><strong>{section.changes}</strong></p>{{ endif }}
     {{ if section.slow }}<p>Receiver delay per chunk: {section.run.slow_read_us} µs</p>{{ endif }}

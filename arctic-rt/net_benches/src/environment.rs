@@ -305,6 +305,10 @@ pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
 
         let server = match scenario {
             Scenario::TcpMulti(_) => "TCP_NODELAY=1, ordinary send with MSG_NOSIGNAL".into(),
+            Scenario::FixedBuffers(spec) => format!(
+                "TCP_NODELAY=1, one reusable {} B buffer per stream, read/write or read_fixed/write_fixed",
+                spec.buffer_bytes
+            ),
             Scenario::ProvidedBuffers(spec) => format!(
                 "TCP_NODELAY=1, MSG_NOSIGNAL, {} B receive buffers, Arctic single-shot recv or recv_provided",
                 spec.buffer_bytes

@@ -44,6 +44,14 @@ requests_per_connection = 10000
 buffer_bytes = 16384
 payload_bytes = [64, 512, 4096]
 
+[scenarios.tcp_fixed_buffers]
+enabled = false
+port = 9021
+connections = 8
+requests_per_connection = 10000
+buffer_bytes = 16384
+payload_bytes = [4096, 8192, 16384]
+
 [scenarios.tcp_echo]
 enabled = true
 port = 9000

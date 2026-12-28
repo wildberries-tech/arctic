@@ -130,6 +130,10 @@ exec sh -c "$1"
     buffers["buffer_bytes"] = 4096.into();
     buffers["payload_bytes"] = vec![64, 1200].into();
 
+    let mut fixed = buffers.clone();
+    fixed["payload_bytes"] = vec![1200, 4096].into();
+    config["scenarios"]["tcp_fixed_buffers"] = fixed;
+
     fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
@@ -476,7 +480,9 @@ exec sh -c "$1"
     assert!(!features.contains("Runtime · tokio"));
     assert!(features.contains("Runtime · arctic-rt"));
     assert_eq!(features.matches("send_zc relative to send").count(), 2);
-    assert_eq!(features.matches("<svg").count(), 20);
+    assert_eq!(features.matches("<svg").count(), 28);
+    assert_eq!(features.matches("fixed relative to plain").count(), 2);
+    assert!(!html.contains("TCP fixed buffers"));
 
     assert!(!features.contains("incremental relative to"));
 
@@ -516,13 +522,26 @@ exec sh -c "$1"
         }
     }
 
-    for (first, size) in [(219, 64), (221, 1200)] {
-        for (i, mode) in ["plain", "provided"].iter().enumerate() {
+    let comparisons = [
+        (219, 64, "provided"),
+        (221, 1200, "provided"),
+        (223, 1200, "fixed"),
+        (225, 4096, "fixed"),
+    ];
+
+    for (first, size, candidate) in comparisons {
+        for (i, mode) in ["plain", candidate].iter().enumerate() {
             let file = format!("{}.json", first + i);
             let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
             let server = &report["reports"][1]["metrics"];
             assert!(features.contains(&file));
             assert_eq!(report["operation"], *mode);
+
+            assert_eq!(
+                report["run"]["scenario"],
+                format!("tcp_{candidate}_buffers")
+            );
+
             assert_eq!(server["received_bytes"], 64 * size);
             let reads = server["results"].as_u64().context("missing read count")?;
 
