@@ -15,7 +15,8 @@ cargo run -- bench.toml
 ```
 
 Use `cargo run -- bench.toml /path/to/results` to override `target/reports`.
-Each invocation creates a timestamped directory. Open `index.html` there after the suite finishes.
+Each invocation creates a timestamped directory. Open `index.html` for runtime comparisons
+and `io-uring.html` for Arctic-only feature comparisons. Only enabled suites produce a page.
 The page contains inline SVG charts and tables grouped by run and message size. Runtime names link
 to numbered JSON files. The runner also prints each JSON report to stdout. Build and SSH diagnostics
 go to stderr. Failed measurements appear as errors, not zeroes. The runner finishes the remaining
@@ -79,6 +80,41 @@ only when the proxy scenario is enabled. The section name assigns the role.
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
   for Arctic, Tokio Uring, Monoio, Glommio and Compio. Ensure file descriptor and thread limits
   allow the selected concurrency.
+
+## Arctic io_uring features · send vs send_zc
+
+Enable `[scenarios.send_zc]` in the same machine configuration. It is off in the example.
+To run only the feature comparison, omit or disable the other scenario sections.
+
+```toml
+[scenarios.send_zc]
+enabled = true
+port = 9008
+connections = 4
+bytes_per_connection = 134217728
+payload_bytes = [4096, 16384, 65536, 262144, 1048576]
+```
+
+For each chunk size the server streams the same number of bytes to the load generator,
+first with `Op::send`, then with `Op::send_zc`. Both use a fresh single-threaded Arctic
+matched executor, TCP_NODELAY, MSG_NOSIGNAL and one reusable, unregistered buffer per stream.
+Both retry short sends. There is one outstanding send per stream. Arctic waits for kernel buffer
+release on the zero-copy path, so concurrency and network RTT matter. Use 1–256 connections.
+The byte count must be a positive multiple of every chunk size (1 byte to 1 MiB).
+
+The receiver starts timing after connection, buffer and reader setup, when it sends the start
+signal. It checks all bytes and requires EOF. Timing ends at the last verified byte. Sender
+CPU is process CPU time from task launch through final completions, not total host CPU or NIC
+work. The report compares delivered MiB/s and sender CPU ms/GiB. Positive throughput change
+and negative CPU change favor send_zc. Elapsed time and actual send counts are diagnostic.
+Each pair is a single observation. Repeat on quiet hosts to check variability.
+
+Use separate physical machines with a fast link to evaluate copy savings. Linux 6.0 or newer
+with `IORING_OP_SEND_ZC` support is required on the sender. Check the locked-memory limit
+against concurrent buffers, including page rounding and headroom. Reduce concurrency if the
+kernel returns ENOMEM. Unsupported operations are errors, not retries with ordinary send.
+The kernel can still copy data, especially over loopback. Arctic does not expose per-send copy
+notifications to this benchmark, so the report compares operations, not proven zero-copy rates.
 
 ## TCP echo comparison
 

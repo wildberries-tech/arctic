@@ -14,6 +14,13 @@ ip = "10.0.0.2"
 ssh = "bench@backend.example.org"
 ip = "10.0.0.3"
 
+[scenarios.send_zc]
+enabled = false
+port = 9008
+connections = 4
+bytes_per_connection = 134217728
+payload_bytes = [4096, 16384, 65536, 262144, 1048576]
+
 [scenarios.tcp_echo]
 enabled = true
 port = 9000

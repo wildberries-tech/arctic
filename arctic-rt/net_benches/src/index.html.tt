@@ -3,16 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Arctic · Network runtime comparison</title>
-  <style>{css | unescaped}{summary_css | unescaped}</style>
+  <title>Arctic · {{ if feature }}io_uring features{{ else }}Network runtime comparison{{ endif }}</title>
+  <style>{css | unescaped}{{ if summary }}{summary_css | unescaped}{{ endif }}</style>
 </head>
 <body>
   <header>
-    <h1>Network · runtime comparison</h1>
+    {{ if feature }}
+    <h1>Arctic · io_uring features</h1>
+    <p>TCP sends on Arctic only. One operation per stream at a time. Send_zc waits for the kernel to release the buffer. The kernel may still copy data, especially on loopback. Copy fallback is not measured.</p>
+    {{ else }}<h1>Network · runtime comparison</h1>{{ endif }}
     <p>Matched profile · single-threaded executors · suite start {environment.timestamp} ms since Unix epoch</p>
     <p>↑ Higher is better · ↓ Lower is better · Each chart starts at zero and scales independently.</p>
   </header>
-  {{ call summary with summary }}
+  {{ if summary }}{{ call summary with summary }}{{ endif }}
   <aside class="context" id="environment">
     <h2>Test environment</h2>
     <p>Sampled on the worker hosts before the suite. Limits and CPU affinity apply to the probe's SSH session. A dash means not applicable or not reported.</p>
@@ -40,9 +43,13 @@
     <p>Kernel values use Linux sysctl units. Buffer sizes are in bytes, tcp_mem and udp_mem in pages. Interface selection uses local addresses and route source hints, not packet tracing.</p>
   </aside>
   {{ for section in sections }}
-  <section id="{section.id}">
-    <a href="#summary">Scenario scores ↑</a>
+  <section{{ if section.id }} id="{section.id}"{{ endif }}>
+    {{ if summary }}<a href="#summary">Scenario scores ↑</a>{{ endif }}
     <h2>Run {section.number} · {section.name}{{ if section.profile }} / {section.profile}{{ endif }} · {section.size}</h2>
+    {{ if feature }}
+    <p>server → loadgen · {section.run.connections} streams × {section.run.bytes_per_connection} bytes · receiver verifies all bytes</p>
+    {{ if section.changes }}<p><strong>send_zc relative to send</strong> · {section.changes}</p>{{ endif }}
+    {{ else }}
     {{ if section.flow }}
     <p>{section.flow} · {section.run.datagrams} datagrams · {section.run.drain_ms} ms drain · no acknowledgements</p>
     {{ if section.bursts }}<p>{section.bursts} bursts × {section.run.burst_size} datagrams · {section.run.gap_us} µs gap · rates include gaps</p>{{ endif }}
@@ -63,6 +70,7 @@
     {{ endif }}
     {{ endif }}
     {{ endif }}
+    {{ endif }}
     {{ if section.slow }}<p>Receiver delay per chunk: {section.run.slow_read_us} µs</p>{{ endif }}
     <details class="context">
       <summary>{section.protocol} socket settings and startup samples</summary>
@@ -72,7 +80,7 @@
       </tbody></table>
       <p>getsockopt before timing. TCP listeners are not established streams. Autotuning can change buffer sizes later. No sampling inside timed connection cycles.</p>
       <div class="table"><table>
-        <thead><tr><th>Runtime</th><th>Role</th><th>Socket</th><th>Observed options</th></tr></thead>
+        <thead><tr><th>{{ if feature }}Operation{{ else }}Runtime{{ endif }}</th><th>Role</th><th>Socket</th><th>Observed options</th></tr></thead>
         <tbody>
           {{ for row in section.rows }}
           {{ for sample in row.samples }}
@@ -89,7 +97,7 @@
     </div>
     <div class="table">
       <table>
-        <thead><tr><th>Runtime / JSON</th><th>Version</th>{{ for title in section.titles }}<th>{title}</th>{{ endfor }}</tr></thead>
+        <thead><tr><th>{{ if feature }}Operation{{ else }}Runtime{{ endif }} / JSON</th><th>{{ if feature }}Arctic {{ endif }}Version</th>{{ for title in section.titles }}<th>{title}</th>{{ endfor }}</tr></thead>
         <tbody>
         {{ for row in section.rows }}
           <tr><th><a href="{row.file}">{row.runtime}</a></th><td>{row.version}</td>

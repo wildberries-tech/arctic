@@ -16,7 +16,7 @@ use arctic_rt::io::SharedFd;
 use arctic_rt::io::traits::{Device, SocketDevice};
 use arctic_rt::op::Op;
 use monoio::io::{AsyncReadRent, AsyncWriteRent, Splitable};
-use net_benches::traffic::PendingRequest;
+use net_benches::traffic::{PendingRequest, process_cpu};
 use net_benches::{
     ARCTIC_BACKLOG, HalfClose, Runtime, TCP_BUFFER_BYTES as BUFFER_SIZE, TcpServer, parameters,
     sockets,
@@ -36,20 +36,6 @@ static RESETS: AtomicU64 = AtomicU64::new(0);
 fn notify_ready() -> io::Result<()> {
     writeln!(io::stdout(), "READY")?;
     io::stdout().flush()
-}
-
-fn process_cpu() -> Result<Duration> {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-
-    // SAFETY: clock_gettime writes to a valid timespec and retains no pointer.
-    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-
-    Ok(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
 }
 
 fn idle_metrics(input: &mut impl Read) -> Result<Value> {

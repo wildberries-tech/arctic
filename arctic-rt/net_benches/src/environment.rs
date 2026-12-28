@@ -128,6 +128,21 @@ impl Environment {
             .next()
     }
 
+    fn build_fields(&self, is_feature: bool) -> Fields {
+        let mut build = self.build.clone();
+
+        if is_feature {
+            build.retain(|key, _| !key.starts_with("Runtime · ") || key == "Runtime · arctic-rt");
+
+            if let Some(batch) = build.remove("Arctic wake batch / Tokio and Compio event interval")
+            {
+                build.insert("Arctic wake batch".into(), batch);
+            }
+        }
+
+        build
+    }
+
     pub fn measurement(&self, plan: &Plan<'_>, scenario: &Scenario) -> Value {
         let mut machines = BTreeMap::new();
 
@@ -158,13 +173,13 @@ impl Environment {
 
         json!({
             "suite_unix_ms": self.timestamp_ms,
-            "build": self.build,
+            "build": self.build_fields(plan.send_mode.is_some()),
             "machines": machines,
             "socket_settings": socket_settings(plan, scenario),
         })
     }
 
-    pub fn html(&self) -> Value {
+    pub fn html(&self, is_feature: bool) -> Value {
         type Select = fn(&Snapshot) -> &Fields;
 
         let mut groups = Vec::new();
@@ -177,12 +192,18 @@ impl Environment {
             ("Kernel · UDP", |m| &m.udp),
         ];
 
+        let machines: BTreeMap<_, _> = self
+            .machines
+            .iter()
+            .filter(|(role, _)| !is_feature || **role != Role::Upstream)
+            .collect();
+
         for (title, select) in categories {
-            let keys: BTreeSet<_> = self
-                .machines
-                .values()
-                .flat_map(|m| select(m).keys())
-                .collect();
+            if is_feature && title == "Kernel · UDP" {
+                continue;
+            }
+
+            let keys: BTreeSet<_> = machines.values().flat_map(|m| select(m).keys()).collect();
 
             if keys.is_empty() {
                 continue;
@@ -191,8 +212,7 @@ impl Environment {
             let mut rows = Vec::new();
 
             for name in keys {
-                let values: Vec<_> = self
-                    .machines
+                let values: Vec<_> = machines
                     .values()
                     .map(|m| select(m).get(name).map(String::as_str).unwrap_or("—"))
                     .collect();
@@ -203,11 +223,11 @@ impl Environment {
             groups.push(json!({"title": title, "rows": rows}));
         }
 
-        let roles: Vec<_> = self.machines.keys().collect();
+        let roles: Vec<_> = machines.keys().collect();
 
         json!({
             "timestamp": self.timestamp_ms,
-            "build": fields(&self.build),
+            "build": fields(&self.build_fields(is_feature)),
             "roles": roles,
             "groups": groups,
         })
@@ -273,6 +293,18 @@ pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
     }
 
     settings.insert("loadgen".into(), client);
+
+    if plan.send_mode.is_some() {
+        let bytes = plan.payload_bytes;
+        settings.insert("server".into(), format!("TCP_NODELAY=1, MSG_NOSIGNAL, one reusable {bytes} B buffer per stream, no registered buffers"));
+
+        settings.insert(
+            "Listener".into(),
+            format!("Arctic backlog {ARCTIC_BACKLOG}, SO_REUSEADDR + SO_REUSEPORT"),
+        );
+
+        return settings;
+    }
 
     settings.insert(
         "server".into(),

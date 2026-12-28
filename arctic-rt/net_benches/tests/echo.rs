@@ -29,6 +29,8 @@ printf '{"target":{"name":"udp-echo-server"},"executable":"%s"}\n' "$UDP_SERVER"
 printf '{"target":{"name":"udp-flow-loadgen"},"executable":"%s"}\n' "$FLOW_LOADGEN"
 printf '{"target":{"name":"udp-flow-server"},"executable":"%s"}\n' "$FLOW_SERVER"
 printf '{"target":{"name":"bench-info"},"executable":"%s"}\n' "$INFO"
+printf '{"target":{"name":"tcp-send-server"},"executable":"%s"}\n' "$SEND_SERVER"
+printf '{"target":{"name":"tcp-send-loadgen"},"executable":"%s"}\n' "$SEND_LOADGEN"
 "#,
         ),
         (
@@ -96,6 +98,13 @@ exec sh -c "$1"
         flow["drain_ms"] = 25.into();
     }
 
+    let send = &mut config["scenarios"]["send_zc"];
+    send["enabled"] = true.into();
+    send["port"] = i64::from(port).into();
+    send["connections"] = 2.into();
+    send["bytes_per_connection"] = 262144.into();
+    send["payload_bytes"] = vec![4096, 131072].into();
+
     fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
@@ -111,6 +120,8 @@ exec sh -c "$1"
         .env("FLOW_LOADGEN", env!("CARGO_BIN_EXE_udp-flow-loadgen"))
         .env("FLOW_SERVER", env!("CARGO_BIN_EXE_udp-flow-server"))
         .env("INFO", env!("CARGO_BIN_EXE_bench-info"))
+        .env("SEND_SERVER", env!("CARGO_BIN_EXE_tcp-send-server"))
+        .env("SEND_LOADGEN", env!("CARGO_BIN_EXE_tcp-send-loadgen"))
         .args(["test.toml", "reports"])
         .output()?;
 
@@ -424,6 +435,31 @@ exec sh -c "$1"
         assert!(duration >= 0.006);
         assert_eq!(roles[1]["metrics"]["complete_bursts"], 4);
         assert_eq!(report["summary"]["complete_bursts_percent"], 100.);
+    }
+
+    let features = fs::read_to_string(reports.join("io-uring.html"))?;
+    assert!(!html.contains("send_zc"));
+    assert!(!features.contains("UDP burst"));
+    assert!(!features.contains("id=\"summary\""));
+    assert!(!features.contains("href=\"#summary\""));
+    assert!(html.contains("id=\"summary\""));
+    assert!(!features.contains("Kernel · UDP"));
+    assert!(!features.contains("Runtime · tokio"));
+    assert!(features.contains("Runtime · arctic-rt"));
+    assert_eq!(features.matches("send_zc relative to send").count(), 2);
+    assert_eq!(features.matches("<svg").count(), 4);
+
+    for (index, mode) in ["send", "send_zc", "send", "send_zc"].iter().enumerate() {
+        let file = format!("{}.json", 211 + index);
+        let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
+        assert!(features.contains(&file));
+        assert!(!html.contains(&file));
+        assert_eq!(report["runtime"], "arctic");
+        assert_eq!(report["send_mode"], *mode);
+        assert_eq!(report["reports"][0]["metrics"]["received_bytes"], 524288);
+        assert_eq!(report["reports"][1]["metrics"]["sent_bytes"], 524288);
+        assert!(report["summary"]["delivered_mib_per_s"].is_number());
+        assert!(report["summary"]["cpu_ms_per_gib"].is_number());
     }
 
     fs::remove_dir_all(dir)?;

@@ -97,7 +97,28 @@ fn execute(
         driver.signal(b'W')?;
     }
 
-    let mut reports = vec![driver.finish()?];
+    let driver = driver.finish();
+
+    if plan.send_mode.is_some() {
+        let sender = services.pop().context("missing TCP sender")?;
+
+        // On success the sender exits after the last buffer release, not on SSH EOF.
+        let report = if driver.is_ok() {
+            sender.finish()
+        } else {
+            sender.stop()
+        };
+
+        if let Ok(report) = &report
+            && let Some(error) = report["metrics"]["error"].as_str()
+        {
+            anyhow::bail!("TCP sender: {error}");
+        }
+
+        return Ok(json!([driver?, report?]));
+    }
+
+    let mut reports = vec![driver?];
 
     if let Some(spec) = scenario.udp_flow() {
         // UDP has no EOF. Leave the receiver running for packets still in flight.
@@ -140,12 +161,13 @@ fn main() -> Result<()> {
         let file = format!("{:03}.json", i + 1);
         let path = dir.join(&file);
 
-        let workload = match plan.idle_ms {
-            Some(ms) => format!(
+        let workload = match (plan.idle_ms, plan.send_mode) {
+            (Some(ms), _) => format!(
                 "{} idle connections for {ms} ms",
                 plan.driver.params["connections"]
             ),
-            None => format!("{:?} {} B", plan.profile, plan.payload_bytes),
+            (_, Some(mode)) => format!("{} {} B", mode.name(), plan.payload_bytes),
+            _ => format!("{:?} {} B", plan.profile, plan.payload_bytes),
         };
 
         eprintln!(
@@ -170,6 +192,10 @@ fn main() -> Result<()> {
             "driver_parameters": plan.driver.params,
         });
 
+        if let Some(mode) = plan.send_mode {
+            report["send_mode"] = json!(mode);
+        }
+
         let result = execute(plan, scenario, &paths)
             .and_then(|reports| {
                 report["reports"] = reports;
@@ -186,7 +212,13 @@ fn main() -> Result<()> {
                     return Ok(summary);
                 }
 
-                Metrics::read(&report["reports"], scenario)
+                let metrics = Metrics::read(&report["reports"], scenario)?;
+
+                if plan.send_mode.is_some() {
+                    report["summary"] = json!(metrics);
+                }
+
+                Ok(metrics)
             })
             .map_err(|error| format!("{error:#}"));
 

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use net_benches::{ProxyProfile, Runtime};
+use net_benches::{ProxyProfile, Runtime, SendMode};
 use plotters::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +20,12 @@ use self::summary::Summary;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Metrics {
+    Send {
+        delivered_mib_per_s: f64,
+        cpu_ms_per_gib: f64,
+        elapsed_ms: f64,
+        operations: u64,
+    },
     UdpFlow {
         sent_per_s: f64,
         delivered_per_s: f64,
@@ -142,6 +148,51 @@ impl Metrics {
             .find(|r| r["role"] == "loadgen")
             .context("missing loadgen report")?;
 
+        if matches!(scenario, Scenario::SendZc(_)) {
+            let server = rows
+                .iter()
+                .find(|r| r["role"] == "server")
+                .context("missing sender report")?;
+
+            let sender = &server["metrics"];
+            let receiver = &driver["metrics"];
+
+            let bytes = receiver["received_bytes"]
+                .as_u64()
+                .context("missing byte count")?;
+
+            let elapsed = receiver["elapsed_s"]
+                .as_f64()
+                .context("missing receiver time")?;
+
+            let cpu = sender["cpu_s"]
+                .as_f64()
+                .context("missing sender CPU time")?;
+
+            let operations = sender["operations"]
+                .as_u64()
+                .context("missing send count")?;
+
+            anyhow::ensure!(
+                bytes > 0 && sender["sent_bytes"] == bytes,
+                "TCP byte count mismatch"
+            );
+
+            anyhow::ensure!(
+                elapsed > 0. && cpu >= 0. && operations > 0,
+                "invalid send metrics"
+            );
+
+            let mib = bytes as f64 / 1048576.;
+
+            return Ok(Self::Send {
+                delivered_mib_per_s: mib / elapsed,
+                cpu_ms_per_gib: cpu * 1024000. / mib,
+                elapsed_ms: elapsed * 1000.,
+                operations,
+            });
+        }
+
         let mut metrics = Self::deserialize(&driver["metrics"])?;
 
         if matches!(scenario, Scenario::Abrupt(_)) {
@@ -239,6 +290,17 @@ impl Metrics {
         const MIB: f64 = 1048576.;
 
         match *self {
+            Self::Send {
+                delivered_mib_per_s,
+                cpu_ms_per_gib,
+                elapsed_ms,
+                operations,
+            } => [
+                delivered_mib_per_s,
+                cpu_ms_per_gib,
+                elapsed_ms,
+                operations as f64,
+            ],
             Self::UdpFlow {
                 sent_per_s,
                 delivered_per_s,
@@ -381,6 +443,15 @@ fn format_metric(value: f64) -> String {
     }
 }
 
+fn series(plan: &Plan<'_>) -> Result<String> {
+    if let Some(mode) = plan.send_mode {
+        return Ok(mode.name().into());
+    }
+
+    let name = serde_json::to_value(plan.runtime)?;
+    Ok(name.as_str().context("invalid runtime name")?.to_owned())
+}
+
 fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
     let value = |row: &Measurement| row.result.as_ref().ok().map(|m| m.values()[column]);
 
@@ -398,17 +469,18 @@ fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
 
         for (index, (plan, row)) in rows.iter().enumerate() {
             let y = 8 + index as i32 * 32;
-            let name = serde_json::to_value(plan.runtime)?;
-            let name = name.as_str().context("invalid runtime name")?;
-            area.draw_text(name, &text, (4, y + 3))?;
+            let name = series(plan)?;
+            area.draw_text(&name, &text, (4, y + 3))?;
+
+            let fill = match plan.send_mode {
+                Some(SendMode::Send) => RGBColor(95, 112, 130),
+                _ => color(plan.runtime),
+            };
 
             if let Some(n) = value(row) {
                 let width = (260. * n / max.max(f64::EPSILON)).round() as i32;
 
-                let bar = Rectangle::new(
-                    [(100, y), (100 + width, y + 20)],
-                    color(plan.runtime).filled(),
-                );
+                let bar = Rectangle::new([(100, y), (100 + width, y + 20)], fill.filled());
 
                 area.draw(&bar)?;
                 area.draw_text(&format_metric(n), &text, (108 + width, y + 3))?;
@@ -430,10 +502,25 @@ pub fn write(
     results: &[Measurement],
     environment: &Environment,
 ) -> Result<()> {
-    let page = render(config, plans, results, environment)?;
-    let path = dir.join("index.html");
-    fs::write(&path, page)?;
-    eprintln!("HTML report: {}", path.display());
+    // Feature scenarios are appended after the runtime suite by the planner.
+    let split = plans.partition_point(|plan| plan.send_mode.is_none());
+
+    let pages = [
+        ("index.html", 0..split),
+        ("io-uring.html", split..plans.len()),
+    ];
+
+    for (file, range) in pages {
+        if range.is_empty() {
+            continue;
+        }
+
+        let page = render(config, &plans[range.clone()], &results[range], environment)?;
+        let path = dir.join(file);
+        fs::write(&path, page)?;
+        eprintln!("HTML report: {}", path.display());
+    }
+
     Ok(())
 }
 
@@ -453,6 +540,7 @@ fn render(
     results: &[Measurement],
     environment: &Environment,
 ) -> Result<String> {
+    let is_feature = plans.first().is_some_and(|p| p.send_mode.is_some());
     let rows: Vec<_> = plans.iter().zip(results).collect();
 
     let groups = rows.chunk_by(|(a, _), (b, _)| {
@@ -463,7 +551,7 @@ fn render(
     });
 
     let mut sections = Vec::new();
-    let mut summary = Summary::default();
+    let mut summary = (!is_feature).then(Summary::default);
 
     let exchange_titles = [
         "Requests/s ↑",
@@ -477,6 +565,7 @@ fn render(
         let scenario = &config.runs[plan.run];
 
         let name = match scenario {
+            Scenario::SendZc(_) => "TCP send vs send_zc",
             Scenario::UdpEcho(_) => "UDP echo",
             Scenario::UdpSend(_) => "UDP send",
             Scenario::UdpReceive(_) => "UDP receive",
@@ -512,7 +601,14 @@ fn render(
 
         let bursts = scenario.udp_flow().and_then(|spec| spec.bursts());
 
-        let titles = if flow.is_some() {
+        let titles = if is_feature {
+            [
+                "Delivered MiB/s ↑",
+                "Sender CPU ms/GiB ↓",
+                "Elapsed (ms)",
+                "Send operations",
+            ]
+        } else if flow.is_some() {
             let first = if bursts.is_some() {
                 "Complete bursts (%) ↑"
             } else {
@@ -566,7 +662,13 @@ fn render(
         let mut plots = Vec::new();
         let mut data = Vec::new();
 
-        for (i, title) in titles.iter().enumerate() {
+        let chart_titles = if is_feature {
+            &titles[..2]
+        } else {
+            &titles[..]
+        };
+
+        for (i, title) in chart_titles.iter().enumerate() {
             plots.push(json!({"title": title, "svg": chart(group, i)?}));
         }
 
@@ -575,23 +677,24 @@ fn render(
         for (plan, row) in group {
             let raw = row.result.as_ref().ok().map(Metrics::values);
             let values = raw.map(|values| values.map(format_metric));
-            let runtime = serde_json::to_value(plan.runtime)?;
-            let label = runtime.as_str().context("expected a runtime name")?;
+            let runtime = series(plan)?;
 
-            let directed = raw
-                .into_iter()
-                .flatten()
-                .zip(titles)
-                .map(|(value, title)| {
-                    if title.ends_with('↑') {
-                        value
-                    } else {
-                        -value
-                    }
-                })
-                .collect();
+            if summary.is_some() {
+                let directed = raw
+                    .into_iter()
+                    .flatten()
+                    .zip(titles)
+                    .map(|(value, title)| {
+                        if title.ends_with('↑') {
+                            value
+                        } else {
+                            -value
+                        }
+                    })
+                    .collect();
 
-            metrics.insert(label.to_owned(), directed);
+                metrics.insert(runtime.clone(), directed);
+            }
 
             data.push(json!({
                 "runtime": runtime,
@@ -619,15 +722,36 @@ fn render(
 
         let profile = serde_json::to_value(plan.profile)?;
 
-        let suffix = profile
-            .as_str()
-            .map(|p| format!(" / {p}"))
-            .unwrap_or_default();
+        let id = summary.as_mut().map(|summary| {
+            let suffix = profile
+                .as_str()
+                .map(|p| format!(" / {p}"))
+                .unwrap_or_default();
 
-        let title = format!("{} · {name}{suffix} · {size}", plan.run + 1);
-        let id = summary.add(title, metrics, titles.len());
+            let title = format!("{} · {name}{suffix} · {size}", plan.run + 1);
+            summary.add(title, metrics, titles.len())
+        });
+
+        let mut changes = Vec::new();
+
+        if let [(base, a), (candidate, b)] = group
+            && base.send_mode == Some(SendMode::Send)
+            && candidate.send_mode == Some(SendMode::SendZc)
+            && let (Ok(a), Ok(b)) = (&a.result, &b.result)
+        {
+            let baseline = a.values();
+            let current = b.values();
+
+            for (i, metric) in ["throughput", "CPU per GiB"].iter().enumerate() {
+                if baseline[i] > 0. {
+                    let delta = 100. * (current[i] / baseline[i] - 1.);
+                    changes.push(format!("{metric} {delta:+.2}%"));
+                }
+            }
+        }
 
         sections.push(json!({
+            "changes": changes.join(" · "),
             "id": id, "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),
@@ -643,10 +767,15 @@ fn render(
     template.add_template("summary", summary::TEMPLATE)?;
     template.add_template("index", include_str!("index.html.tt"))?;
 
+    let summary = summary.map(|table| {
+        table.context("All four chart metrics count. Higher is better for ↑ and lower is better for ↓. Each payload size and proxy profile is scored separately.")
+    });
+
     let context = json!({
-        "environment": environment.html(), "sections": sections, "css": include_str!("style.css"),
+        "feature": is_feature,
+        "environment": environment.html(is_feature), "sections": sections, "css": include_str!("style.css"),
         "summary_css": summary::CSS,
-        "summary": summary.context("All four chart metrics count. Higher is better for ↑ and lower is better for ↓. Each payload size and proxy profile is scored separately."),
+        "summary": summary,
     });
 
     Ok(template.render("index", &context)?)

@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use net_benches::{
-    Burst, ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, TcpServer, Traffic,
-    UdpFlow, UdpFlowServer, UdpLoad, UdpServer, Upstream,
+    Burst, ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, SendLoad, SendMode,
+    TcpServer, Traffic, UdpFlow, UdpFlowServer, UdpLoad, UdpServer, Upstream,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -223,6 +223,18 @@ impl UdpStream {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendZc {
+    #[serde(default = "enabled")]
+    enabled: bool,
+    port: u16,
+    connections: usize,
+    bytes_per_connection: usize,
+    #[serde(deserialize_with = "sizes")]
+    payload_bytes: Vec<usize>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "scenario")]
 pub enum Scenario {
@@ -248,6 +260,8 @@ pub enum Scenario {
     UdpReceive(UdpStream),
     #[serde(rename = "udp_burst")]
     UdpBurst(UdpStream),
+    #[serde(rename = "send_zc")]
+    SendZc(SendZc),
 }
 
 impl Scenario {
@@ -278,6 +292,7 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         udp_send: Option<UdpStream>,
         udp_receive: Option<UdpStream>,
         udp_burst: Option<UdpStream>,
+        send_zc: Option<SendZc>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -327,6 +342,10 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         runs.push(Scenario::UdpBurst(burst));
     }
 
+    if let Some(spec) = sections.send_zc.filter(|s| s.enabled) {
+        runs.push(Scenario::SendZc(spec));
+    }
+
     Ok(runs)
 }
 
@@ -342,6 +361,7 @@ pub struct Worker<'a> {
 pub struct Plan<'a> {
     pub run: usize,
     pub runtime: Runtime,
+    pub send_mode: Option<SendMode>,
     pub payload_bytes: usize,
     pub profile: Option<ProxyProfile>,
     pub half_close: Option<HalfClose>,
@@ -373,6 +393,74 @@ impl Config {
         }
 
         Ok(plans)
+    }
+
+    fn expand_send<'a>(
+        &'a self,
+        run: usize,
+        spec: &SendZc,
+        plans: &mut Vec<Plan<'a>>,
+    ) -> Result<()> {
+        let address = self.machines.server.endpoint(spec.port, Role::Server)?;
+
+        ensure!(
+            (1..=256).contains(&spec.connections),
+            "send_zc connections must be 1..=256"
+        );
+
+        validate_list(&spec.payload_bytes, "send_zc payload size")?;
+        let bytes = spec.bytes_per_connection;
+
+        ensure!(
+            bytes > 0 && bytes.checked_mul(spec.connections).is_some(),
+            "invalid send_zc byte count"
+        );
+
+        for &payload_bytes in &spec.payload_bytes {
+            ensure!(
+                (1..=1048576).contains(&payload_bytes),
+                "send_zc payload_bytes must be 1..=1048576"
+            );
+
+            ensure!(
+                bytes.is_multiple_of(payload_bytes),
+                "bytes_per_connection must be a multiple of each send size"
+            );
+
+            for mode in [SendMode::Send, SendMode::SendZc] {
+                let params = json!(SendLoad {
+                    address,
+                    connections: spec.connections,
+                    bytes_per_connection: bytes,
+                    payload_bytes,
+                    mode,
+                });
+
+                plans.push(Plan {
+                    run,
+                    runtime: Runtime::Arctic,
+                    send_mode: Some(mode),
+                    payload_bytes,
+                    profile: None,
+                    half_close: None,
+                    idle_ms: None,
+                    services: vec![Worker {
+                        role: Role::Server,
+                        machine: &self.machines.server,
+                        binary: "tcp-send-server",
+                        params: params.clone(),
+                    }],
+                    driver: Worker {
+                        role: Role::Loadgen,
+                        machine: &self.machines.loadgen,
+                        binary: "tcp-send-loadgen",
+                        params,
+                    },
+                });
+            }
+        }
+
+        Ok(())
     }
 
     fn expand_flow<'a>(
@@ -467,6 +555,7 @@ impl Config {
                 };
 
                 plans.push(Plan {
+                    send_mode: None,
                     run,
                     runtime,
                     payload_bytes,
@@ -530,6 +619,7 @@ impl Config {
                 };
 
                 plans.push(Plan {
+                    send_mode: None,
                     run,
                     runtime,
                     payload_bytes,
@@ -565,6 +655,7 @@ impl Config {
             Scenario::UdpSend(spec) | Scenario::UdpReceive(spec) | Scenario::UdpBurst(spec) => {
                 return self.expand_flow(run, spec, scenario, plans);
             }
+            Scenario::SendZc(spec) => return self.expand_send(run, spec, plans),
             Scenario::UdpEcho(spec) => return self.expand_udp(run, spec, plans),
             Scenario::Echo(s) | Scenario::Streaming(s) => (
                 s.port,
@@ -692,6 +783,7 @@ impl Config {
                     };
 
                     plans.push(Plan {
+                        send_mode: None,
                         run,
                         runtime,
                         payload_bytes: size,
@@ -713,8 +805,9 @@ impl Config {
             Scenario::UdpEcho(_)
             | Scenario::UdpSend(_)
             | Scenario::UdpReceive(_)
-            | Scenario::UdpBurst(_) => {
-                anyhow::bail!("UDP scenario reached TCP planner")
+            | Scenario::UdpBurst(_)
+            | Scenario::SendZc(_) => {
+                anyhow::bail!("unexpected scenario in TCP runtime planner")
             }
             Scenario::Echo(echo) | Scenario::Streaming(echo) => {
                 validate_list(&echo.payload_bytes, "payload size")?;
@@ -846,6 +939,20 @@ mod tests {
         assert_eq!(plans[0].services.len(), 1);
         let is_streaming = active == "tcp_streaming";
         assert_eq!(plans[0].driver.params["streaming_echo"], is_streaming);
+    }
+
+    #[test_case("connections", 0; "empty send group")]
+    #[test_case("bytes_per_connection", 0; "empty send")]
+    #[test_case("bytes_per_connection", 65537; "partial chunk")]
+    #[test_case("payload_bytes", 0; "empty chunk")]
+    #[test_case("payload_bytes", 2097152; "oversized chunk")]
+    fn invalid_send_configuration(key: &str, value: i64) {
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        let send = &mut input["scenarios"]["send_zc"];
+        send["enabled"] = true.into();
+        send[key] = value.into();
+        let config: Config = input.try_into().expect("valid TOML");
+        assert!(config.plans().is_err());
     }
 
     #[test]

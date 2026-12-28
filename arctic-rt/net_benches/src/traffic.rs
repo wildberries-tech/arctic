@@ -173,3 +173,17 @@ impl Traffic {
         Ok(())
     }
 }
+
+pub fn process_cpu() -> Result<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    // SAFETY: clock_gettime writes to a valid timespec and retains no pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+
+    Ok(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+}

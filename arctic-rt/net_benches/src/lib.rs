@@ -199,6 +199,31 @@ pub struct UdpFlowServer {
     pub flow: UdpFlow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMode {
+    Send,
+    SendZc,
+}
+
+impl SendMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::SendZc => "send_zc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SendLoad {
+    pub address: SocketAddr,
+    pub connections: usize,
+    pub bytes_per_connection: usize,
+    pub payload_bytes: usize,
+    pub mode: SendMode,
+}
+
 pub const SOCKET_TIMEOUT_SECS: u64 = 10;
 pub const TCP_BUFFER_BYTES: usize = 16 * 1024;
 pub const ARCTIC_BACKLOG: usize = 1024;
