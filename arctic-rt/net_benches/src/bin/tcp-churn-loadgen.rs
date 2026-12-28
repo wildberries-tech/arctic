@@ -1,5 +1,6 @@
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::mpsc;
 use std::thread::{self, Builder};
 use std::time::{Duration, Instant};
@@ -22,6 +23,32 @@ struct Timings {
 
 fn main() -> Result<()> {
     run_loadgen(run)
+}
+
+fn reset(stream: TcpStream) -> io::Result<()> {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+
+    // SAFETY: The socket and linger value remain valid throughout setsockopt.
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            std::ptr::from_ref(&linger).cast(),
+            size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // Closing with zero linger sends RST instead of initiating a FIN handshake.
+    drop(stream);
+    Ok(())
 }
 
 fn cycle(load: ChurnLoad, request: &[u8], reply: &mut [u8]) -> Result<(Duration, Duration)> {
@@ -61,6 +88,11 @@ fn cycle(load: ChurnLoad, request: &[u8], reply: &mut [u8]) -> Result<(Duration,
         ensure!(reply == request, "invalid echo");
     }
 
+    if load.is_abrupt {
+        reset(stream)?;
+        return Ok((connect, Duration::ZERO));
+    }
+
     // Wait for the peer's FIN so even an empty cycle exercises accept and close.
     stream.shutdown(Shutdown::Write)?;
     ensure!(stream.read(&mut [0])? == 0, "unexpected trailing data");
@@ -72,6 +104,13 @@ fn run(load: ChurnLoad) -> Result<Value> {
         load.connections > 0 && load.cycles_per_client > 0,
         "empty churn workload"
     );
+
+    if load.is_abrupt {
+        ensure!(
+            load.payload_bytes > 0 && load.response_bytes.is_none(),
+            "abrupt close requires an echo"
+        );
+    }
 
     if let Some(size) = load.response_bytes {
         ensure!(
@@ -225,6 +264,7 @@ mod tests {
             cycles_per_client: 1,
             payload_bytes: 4,
             response_bytes: Some(2),
+            is_abrupt: false,
         };
 
         let peer = thread::spawn(move || -> Result<()> {

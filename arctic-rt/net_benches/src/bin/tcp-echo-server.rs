@@ -6,8 +6,8 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::process;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::Builder;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, Builder};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -28,6 +28,8 @@ use crate::profile::Profile;
 
 const BUFFER_SIZE: usize = 16 * 1024;
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
+static IS_ABRUPT: AtomicBool = AtomicBool::new(false);
+static RESETS: AtomicU64 = AtomicU64::new(0);
 
 fn notify_ready() -> io::Result<()> {
     writeln!(io::stdout(), "READY")?;
@@ -87,7 +89,21 @@ fn control() -> Result<()> {
         ensure!(input.read(&mut command)? == 0, "expected shutdown");
     }
 
-    report["accepted"] = json!(ACCEPTED.load(Ordering::Relaxed));
+    let accepted = ACCEPTED.load(Ordering::Relaxed);
+
+    if IS_ABRUPT.load(Ordering::Relaxed) {
+        // The SSH stop signal can overtake the last RST on the data network.
+        let start = Instant::now();
+
+        while RESETS.load(Ordering::Relaxed) < accepted && start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        report["resets"] = json!(RESETS.load(Ordering::Relaxed));
+    }
+
+    report["accepted"] = json!(accepted);
     writeln!(io::stdout(), "{report}")?;
     Ok(())
 }
@@ -108,7 +124,15 @@ fn ready() -> io::Result<()> {
 
 async fn connection(future: impl Future<Output = Result<()>>) {
     if let Err(error) = future.await {
-        eprintln!("connection failed: {error:#}");
+        let is_reset = error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::ConnectionReset);
+
+        if IS_ABRUPT.load(Ordering::Relaxed) && is_reset {
+            RESETS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            eprintln!("connection failed: {error:#}");
+        }
     }
 }
 
@@ -149,6 +173,7 @@ async fn route<S, R, W>(
 
 fn main() -> Result<()> {
     let server: TcpServer = parameters()?;
+    IS_ABRUPT.store(server.is_abrupt, Ordering::Relaxed);
     let address = server.address;
     let profile = Profile::Matched;
 

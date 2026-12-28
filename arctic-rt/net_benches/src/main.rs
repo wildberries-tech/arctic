@@ -154,7 +154,7 @@ fn main() -> Result<()> {
         let result = execute(plan, &paths)
             .and_then(|reports| {
                 report["reports"] = reports;
-                Metrics::read(&report["reports"])
+                Metrics::read(&report["reports"], &config.runs[plan.run])
             })
             .map_err(|error| format!("{error:#}"));
 

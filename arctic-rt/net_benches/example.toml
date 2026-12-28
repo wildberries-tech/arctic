@@ -63,3 +63,11 @@ port = 9002
 connections = 1000
 idle_ms = 5000
 runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]
+
+[scenarios.tcp_abrupt]
+enabled = true
+port = 9003
+connections = 8
+cycles_per_client = 256
+payload_bytes = 64
+runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "smol"]

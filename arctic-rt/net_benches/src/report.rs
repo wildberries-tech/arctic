@@ -52,7 +52,7 @@ pub enum Metrics {
 }
 
 impl Metrics {
-    pub fn read(reports: &Value) -> Result<Self> {
+    pub fn read(reports: &Value, scenario: &Scenario) -> Result<Self> {
         let rows = reports.as_array().context("missing worker reports")?;
 
         let driver = rows
@@ -61,6 +61,27 @@ impl Metrics {
             .context("missing loadgen report")?;
 
         let mut metrics = Self::deserialize(&driver["metrics"])?;
+
+        if matches!(scenario, Scenario::Abrupt(_)) {
+            let Self::Churn {
+                completed_connections,
+                ..
+            } = metrics
+            else {
+                anyhow::bail!("missing abrupt connection metrics");
+            };
+
+            let resets = rows
+                .iter()
+                .find(|r| r["role"] == "server")
+                .and_then(|r| r["metrics"]["resets"].as_u64())
+                .context("missing TCP reset count")?;
+
+            anyhow::ensure!(
+                resets == completed_connections,
+                "server observed {resets} resets but loadgen completed {completed_connections} cycles"
+            );
+        }
 
         if let Self::Idle {
             verified_connections,
@@ -318,9 +339,11 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             Scenario::ConnectionChurn(_) => "TCP connection churn",
             Scenario::HalfClose(_) => "TCP half-close",
             Scenario::Idle(_) => "TCP idle",
+            Scenario::Abrupt(_) => "TCP abrupt connections",
         };
 
-        let is_churn = matches!(scenario, Scenario::ConnectionChurn(_));
+        let is_abrupt = matches!(scenario, Scenario::Abrupt(_));
+        let is_churn = is_abrupt || matches!(scenario, Scenario::ConnectionChurn(_));
         let is_streaming_echo = matches!(scenario, Scenario::Streaming(_));
 
         let is_streaming =
@@ -347,7 +370,11 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             ]
         } else if is_churn {
             [
-                "Connections/s ↑",
+                if is_abrupt {
+                    "Resets/s ↑"
+                } else {
+                    "Connections/s ↑"
+                },
                 "Mean connect (µs) ↓",
                 "Mean cycle (µs) ↓",
                 "Max cycle (µs) ↓",
@@ -403,7 +430,7 @@ fn render(config: &Config, plans: &[Plan<'_>], results: &[Measurement]) -> Resul
             "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),
-            "idle_ms": plan.idle_ms,
+            "idle_ms": plan.idle_ms, "abrupt": is_abrupt,
             "cycles": plan.driver.params["cycles_per_client"], "half_close": plan.half_close.is_some(),
             "plots": plots, "rows": data, "titles": titles,
         }));
@@ -422,6 +449,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn graceful_close_is_not_a_reset() -> Result<()> {
+        let config: Config = toml::from_str(include_str!("../example.toml"))?;
+
+        let scenario = config
+            .runs
+            .iter()
+            .find(|s| matches!(s, Scenario::Abrupt(_)))
+            .context("missing abrupt scenario")?;
+
+        let reports = json!([
+            {"role": "loadgen", "metrics": {
+                "completed_connections": 2, "connections_per_s": 10.,
+                "mean_connect_us": 1., "mean_cycle_us": 2., "max_cycle_us": 3.
+            }},
+            {"role": "server", "metrics": {"accepted": 2, "resets": 1}}
+        ]);
+
+        let error = Metrics::read(&reports, scenario).expect_err("one missing reset");
+        assert!(error.to_string().contains("observed 1 resets"));
+        Ok(())
+    }
+
+    #[test]
     fn failed_measurements_stay_in_their_run() -> Result<()> {
         let mut input: toml::Table = toml::from_str(include_str!("../example.toml"))?;
 
@@ -433,6 +483,7 @@ mod tests {
         input["scenarios"]["tcp_connection_churn"]["enabled"] = false.into();
         input["scenarios"]["tcp_half_close"]["enabled"] = false.into();
         input["scenarios"]["tcp_idle"]["enabled"] = false.into();
+        input["scenarios"]["tcp_abrupt"]["enabled"] = false.into();
         input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
         input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
         let config: Config = input.try_into()?;

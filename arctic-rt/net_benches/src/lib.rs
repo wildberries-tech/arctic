@@ -97,6 +97,8 @@ impl HalfClose {
 pub struct TcpServer {
     pub address: SocketAddr,
     pub runtime: Runtime,
+    #[serde(default)]
+    pub is_abrupt: bool,
     pub upstream: Option<SocketAddr>,
     pub half_close: Option<HalfClose>,
 }
@@ -112,6 +114,8 @@ pub struct ChurnLoad {
     pub address: SocketAddr,
     pub connections: usize,
     pub cycles_per_client: u32,
+    #[serde(default)]
+    pub is_abrupt: bool,
     pub payload_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_bytes: Option<usize>,

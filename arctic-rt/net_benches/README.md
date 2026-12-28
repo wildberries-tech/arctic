@@ -36,11 +36,11 @@ only when the proxy scenario is enabled. The section name assigns the role.
   Use a private test network: the echo service does not authenticate clients.
 - Configure workloads independently in `[scenarios.tcp_echo]`, `[scenarios.tcp_streaming]`,
   `[scenarios.tcp_proxy]`, `[scenarios.tcp_connection_churn]`, `[scenarios.tcp_half_close]`
-    and `[scenarios.tcp_idle]`.
+    `[scenarios.tcp_idle]` and `[scenarios.tcp_abrupt]`.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
   At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
-  churn, half-close and idle in that order, producing 119 measurements in one report. The runner validates the
-  configuration before building.
+  churn, half-close, idle and abrupt connections in that order, producing 126 measurements in
+  one report. The runner validates the configuration before building.
 - Remote hosts need a POSIX-compatible login shell, standard Linux utilities
   (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
   for Arctic, Tokio Uring, Monoio, Glommio and Compio. Ensure file descriptor and thread limits
@@ -173,9 +173,22 @@ Mean and P99 wake RTT measure individual sequential probes, not a simultaneous w
 The example holds 1,000 connections for 5 seconds per runtime. Check `ulimit -n` on both hosts
 and the load generator's ephemeral port budget before increasing the count.
 
+## TCP abrupt connections
+
+`[scenarios.tcp_abrupt]` uses the same two machines and parallel clients as connection churn.
+Each client opens a new socket, verifies one echo, then closes with `SO_LINGER` enabled and
+zero timeout. This sends RST instead of FIN. The echo ensures that the server has accepted the
+connection before the reset. `payload_bytes` defaults to 64 and must be between 1 byte and 1 MiB.
+
+The report shows resets per second, mean connect time and mean and maximum cycle times.
+Timing ends on the client and does not include waiting for the server to process the final resets.
+The server counts `ECONNRESET` separately from EOF and other errors. At shutdown it allows up to
+two seconds for pending resets. The run fails unless accepted connections, observed resets and
+completed client cycles all match. The example generates 8 × 256 resets per runtime.
+
 ## Local checks
 
 Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming, 42 proxy,
-7 connection churn, 21 half-close and 7 idle measurements.
+7 connection churn, 21 half-close, 7 idle and 7 abrupt connection measurements.
 The integration test substitutes native binaries and local pipes for the cross-build and SSH
 transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.

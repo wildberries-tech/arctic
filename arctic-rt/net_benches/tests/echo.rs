@@ -55,9 +55,12 @@ exec sh -c "$1"
         scenario["requests_per_connection"] = 10.into();
     }
 
-    let churn = &mut config["scenarios"]["tcp_connection_churn"];
-    churn["port"] = i64::from(port).into();
-    churn["cycles_per_client"] = 10.into();
+    for name in ["tcp_connection_churn", "tcp_abrupt"] {
+        let churn = &mut config["scenarios"][name];
+        churn["port"] = i64::from(port).into();
+        churn["cycles_per_client"] = 10.into();
+    }
+
     let half_close = &mut config["scenarios"]["tcp_half_close"];
     half_close["port"] = i64::from(port).into();
     half_close["connections"] = 2.into();
@@ -93,8 +96,10 @@ exec sh -c "$1"
         .path();
 
     let html = fs::read_to_string(reports.join("index.html"))?;
-    assert_eq!(html.matches("<svg").count(), 68);
-    assert_eq!(html.matches("<section>").count(), 17);
+    assert_eq!(html.matches("<svg").count(), 72);
+    assert_eq!(html.matches("<section>").count(), 18);
+    assert!(html.contains("TCP abrupt connections"));
+    assert!(html.contains("Resets/s"));
     assert!(html.contains("TCP idle"));
     assert!(html.contains("Idle CPU"));
     assert!(html.contains("Server RSS"));
@@ -236,6 +241,22 @@ exec sh -c "$1"
         assert!(server["idle_s"].as_f64().is_some_and(|v| v >= 0.05));
         assert!(server["idle_cpu_percent"].as_f64().is_some_and(|v| v >= 0.));
         assert!(server["rss_kib"].as_u64().is_some_and(|v| v > 0));
+        assert!(html.contains(&file));
+    }
+
+    for i in 120..=126 {
+        let file = format!("{i:03}.json");
+        let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
+
+        let roles = report["reports"]
+            .as_array()
+            .context("missing abrupt roles")?;
+
+        assert_eq!(report["run"]["scenario"], "tcp_abrupt");
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[0]["metrics"]["completed_connections"], 80);
+        assert_eq!(roles[1]["metrics"]["accepted"], 80);
+        assert_eq!(roles[1]["metrics"]["resets"], 80);
         assert!(html.contains(&file));
     }
 

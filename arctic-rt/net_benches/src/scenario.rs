@@ -197,6 +197,8 @@ pub enum Scenario {
     HalfClose(TcpHalfClose),
     #[serde(rename = "tcp_idle")]
     Idle(TcpIdle),
+    #[serde(rename = "tcp_abrupt")]
+    Abrupt(TcpConnectionChurn),
 }
 
 fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Error> {
@@ -209,6 +211,7 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
         tcp_connection_churn: Option<TcpConnectionChurn>,
         tcp_half_close: Option<TcpHalfClose>,
         tcp_idle: Option<TcpIdle>,
+        tcp_abrupt: Option<TcpConnectionChurn>,
     }
 
     let sections = Sections::deserialize(input)?;
@@ -236,6 +239,10 @@ fn scenarios<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Scenario>, D::Er
 
     if let Some(idle) = sections.tcp_idle.filter(|s| s.enabled) {
         runs.push(Scenario::Idle(idle));
+    }
+
+    if let Some(abrupt) = sections.tcp_abrupt.filter(|s| s.enabled) {
+        runs.push(Scenario::Abrupt(abrupt));
     }
 
     Ok(runs)
@@ -307,7 +314,7 @@ impl Config {
             ),
             Scenario::Idle(s) => (s.port, s.connections, 1, &s.runtimes),
             Scenario::HalfClose(s) => (s.port, s.connections, s.cycles_per_client, &s.runtimes),
-            Scenario::ConnectionChurn(s) => {
+            Scenario::ConnectionChurn(s) | Scenario::Abrupt(s) => {
                 (s.port, s.connections, s.cycles_per_client, &s.runtimes)
             }
         };
@@ -340,100 +347,101 @@ impl Config {
             }
         };
 
-        if matches!(
-            scenario,
-            Scenario::ConnectionChurn(_) | Scenario::HalfClose(_)
-        ) {
+        let is_abrupt = matches!(scenario, Scenario::Abrupt(_));
+        let is_churn = is_abrupt || matches!(scenario, Scenario::ConnectionChurn(_));
+
+        if is_churn || matches!(scenario, Scenario::HalfClose(_)) {
             ensure!(iterations > 0, "cycles_per_client must be positive");
         } else {
             ensure!(iterations > 0, "requests_per_connection must be positive");
         }
 
-        let mut add = |size,
-                       backend: Option<(&'a Machine, Upstream)>,
-                       half_close: Option<HalfClose>| {
-            for &runtime in runtimes {
-                let mut services = Vec::new();
-                let mut upstream = None;
-                let mut traffic = None;
+        let mut add =
+            |size, backend: Option<(&'a Machine, Upstream)>, half_close: Option<HalfClose>| {
+                for &runtime in runtimes {
+                    let mut services = Vec::new();
+                    let mut upstream = None;
+                    let mut traffic = None;
 
-                if let Some((machine, params)) = &backend {
-                    upstream = Some(params.address);
-                    traffic = Some(params.traffic);
+                    if let Some((machine, params)) = &backend {
+                        upstream = Some(params.address);
+                        traffic = Some(params.traffic);
+
+                        services.push(Worker {
+                            role: Role::Upstream,
+                            machine,
+                            binary: "tcp-upstream",
+                            params: json!(params),
+                        });
+                    }
 
                     services.push(Worker {
-                        role: Role::Upstream,
-                        machine,
-                        binary: "tcp-upstream",
-                        params: json!(params),
+                        role: Role::Server,
+                        machine: server,
+                        binary: "tcp-echo-server",
+                        params: json!(TcpServer {
+                            address,
+                            runtime,
+                            is_abrupt,
+                            upstream,
+                            half_close: half_close.filter(|_| upstream.is_none()),
+                        }),
+                    });
+
+                    let (binary, params) = if idle_ms.is_some() {
+                        (
+                            "tcp-idle-loadgen",
+                            json!(IdleLoad {
+                                address,
+                                connections
+                            }),
+                        )
+                    } else if half_close.is_some() || is_churn {
+                        let cycles_per_client = match scenario {
+                            Scenario::Proxy(proxy) => proxy.half_close_cycles_per_client,
+                            _ => iterations,
+                        };
+
+                        let load = ChurnLoad {
+                            address,
+                            connections,
+                            payload_bytes: size,
+                            cycles_per_client,
+                            is_abrupt,
+                            response_bytes: half_close.map(|spec| spec.response_bytes),
+                        };
+
+                        ("tcp-churn-loadgen", json!(load))
+                    } else {
+                        let load = EchoLoad {
+                            address,
+                            connections,
+                            payload_bytes: size,
+                            requests_per_connection: iterations,
+                            streaming_echo: matches!(scenario, Scenario::Streaming(_)),
+                            traffic,
+                        };
+
+                        ("tcp-echo-loadgen", json!(load))
+                    };
+
+                    plans.push(Plan {
+                        run,
+                        runtime,
+                        payload_bytes: size,
+                        profile: traffic.map(|t| t.profile),
+                        half_close,
+                        idle_ms,
+                        services,
+                        driver: Worker {
+                            role: Role::Loadgen,
+                            machine: &self.machines.loadgen,
+                            binary,
+                            params,
+                        },
                     });
                 }
-
-                services.push(Worker {
-                    role: Role::Server,
-                    machine: server,
-                    binary: "tcp-echo-server",
-                    params: json!(TcpServer {
-                        address,
-                        runtime,
-                        upstream,
-                        half_close: half_close.filter(|_| upstream.is_none()),
-                    }),
-                });
-
-                let (binary, params) = if idle_ms.is_some() {
-                    (
-                        "tcp-idle-loadgen",
-                        json!(IdleLoad {
-                            address,
-                            connections
-                        }),
-                    )
-                } else if half_close.is_some() || matches!(scenario, Scenario::ConnectionChurn(_)) {
-                    let cycles_per_client = match scenario {
-                        Scenario::Proxy(proxy) => proxy.half_close_cycles_per_client,
-                        _ => iterations,
-                    };
-
-                    let load = ChurnLoad {
-                        address,
-                        connections,
-                        payload_bytes: size,
-                        cycles_per_client,
-                        response_bytes: half_close.map(|spec| spec.response_bytes),
-                    };
-
-                    ("tcp-churn-loadgen", json!(load))
-                } else {
-                    let load = EchoLoad {
-                        address,
-                        connections,
-                        payload_bytes: size,
-                        requests_per_connection: iterations,
-                        streaming_echo: matches!(scenario, Scenario::Streaming(_)),
-                        traffic,
-                    };
-
-                    ("tcp-echo-loadgen", json!(load))
-                };
-
-                plans.push(Plan {
-                    run,
-                    runtime,
-                    payload_bytes: size,
-                    profile: traffic.map(|t| t.profile),
-                    half_close,
-                    idle_ms,
-                    services,
-                    driver: Worker {
-                        role: Role::Loadgen,
-                        machine: &self.machines.loadgen,
-                        binary,
-                        params,
-                    },
-                });
-            }
-        };
+            };
 
         match scenario {
             Scenario::Echo(echo) | Scenario::Streaming(echo) => {
@@ -448,7 +456,12 @@ impl Config {
                 }
             }
             Scenario::Idle(_) => add(0, None, None),
-            Scenario::ConnectionChurn(churn) => {
+            Scenario::ConnectionChurn(churn) | Scenario::Abrupt(churn) => {
+                ensure!(
+                    !is_abrupt || churn.payload_bytes > 0,
+                    "tcp_abrupt requires a nonempty echo"
+                );
+
                 ensure!(
                     churn.payload_bytes <= 1048576,
                     "payload_bytes must be 0..=1048576"
@@ -548,6 +561,7 @@ mod tests {
         input["scenarios"]["tcp_connection_churn"]["enabled"] = false.into();
         input["scenarios"]["tcp_half_close"]["enabled"] = false.into();
         input["scenarios"]["tcp_idle"]["enabled"] = false.into();
+        input["scenarios"]["tcp_abrupt"]["enabled"] = false.into();
         let mut config: Config = input.try_into().expect("valid echo config");
         config.machines.upstream = None;
 
@@ -569,7 +583,7 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 119);
+        assert_eq!(plans.len(), 126);
         let echo = &plans[0];
 
         for plan in &plans[42..84] {
@@ -599,6 +613,7 @@ mod tests {
         assert_eq!(plans[0].idle_ms, Some(5000));
     }
 
+    #[test_case("payload_bytes = 64", "payload_bytes = 0"; "empty abrupt echo")]
     #[test_case("idle_ms = 5000", "idle_ms = 0"; "no idle time")]
     #[test_case("connections = 1000", "connections = 0"; "no idle sockets")]
     #[test_case("cycles_per_client = 256", "cycles_per_client = 0"; "empty churn")]

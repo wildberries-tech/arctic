@@ -20,6 +20,7 @@
     {{ else }}
     {{ if section.churn }}
     <p>loadgen → server{{ if section.profile }} → upstream{{ endif }} · {section.run.connections} parallel clients × {section.cycles} fresh connections</p>
+    {{ if section.abrupt }}<p>Each client verifies one echo, then resets the connection. The server must observe every RST.</p>{{ endif }}
     {{ if section.half_close }}<p>TTFB starts after the client shuts down writes. Responses begin only after EOF.</p>{{ endif }}
     {{ else }}
     <p>loadgen → server{{ if section.profile }} → upstream{{ endif }} · {section.run.connections} connections × {section.run.requests_per_connection} {{ if section.streaming }}chunks per active direction{{ else }}requests{{ endif }}</p>
