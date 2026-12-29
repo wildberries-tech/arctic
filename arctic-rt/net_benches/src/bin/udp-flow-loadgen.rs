@@ -1,34 +1,36 @@
-use std::net::UdpSocket;
-use std::thread::Builder;
-
 use anyhow::Result;
-use net_benches::traffic::TIMEOUT;
-use net_benches::{UdpFlow, parameters, udp_flow};
+use net_benches::loadgen::{runtime, timed};
+use net_benches::udp_flow::{Stream, run};
+use net_benches::{Runtime, UdpFlow};
+use tokio::net::UdpSocket;
 
 fn main() -> Result<()> {
-    let flow: UdpFlow = parameters()?;
+    let (runtime, flow) = runtime::<UdpFlow>()?;
 
-    smol::block_on(udp_flow::run(
+    runtime.block_on(run(
         flow,
-        None,
-        async |flow: UdpFlow, stream: udp_flow::Stream| {
-            let socket = UdpSocket::bind(flow.local)?;
-            socket.connect(flow.peer)?;
-            socket.set_write_timeout(Some(TIMEOUT))?;
+        Runtime::Tokio,
+        async |flow: UdpFlow, stream: Stream| {
+            let socket = timed(UdpSocket::bind(flow.local)).await?;
+            timed(socket.connect(flow.peer)).await?;
 
-            // The reference endpoint uses blocking socket calls regardless of the server runtime.
-            Builder::new().spawn(move || {
-                smol::block_on(stream.run(async move |mut buf| {
+            let task = stream.run_with_timer(
+                async move |mut buf| {
                     let n = if flow.is_sender {
-                        socket.send(&buf)?
+                        timed(socket.send(&buf)).await?
                     } else {
-                        socket.recv(&mut buf)?
+                        socket.recv(&mut buf).await?
                     };
 
                     Ok((n, buf))
-                }))
-            })?;
+                },
+                async |delay| {
+                    tokio::time::sleep(delay).await;
+                    Ok(())
+                },
+            );
 
+            drop(tokio::spawn(task));
             Ok(())
         },
     ))

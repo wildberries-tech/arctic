@@ -1,15 +1,13 @@
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
-use std::sync::mpsc;
-use std::thread::{self, Builder};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
-use net_benches::traffic::{
-    TCP_WARMUP, TCP_WARMUP_END, TIMEOUT, configure, run_loadgen, wait_for_start,
-};
+use net_benches::loadgen::{Gate, Participant, connect, run_loadgen, timed};
+use net_benches::traffic::{TCP_WARMUP, TCP_WARMUP_END};
 use net_benches::{EchoLoad, sockets};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 
 fn main() -> Result<()> {
     run_loadgen(run)
@@ -21,9 +19,10 @@ fn mark_chunk(data: &mut [u8], seq: u32) {
     data[..len].copy_from_slice(&bytes[..len]);
 }
 
-const MAX_RTT_SAMPLES: usize = 256 * 1024 * 1024 / size_of::<Duration>();
+// The budget covers both per-client samples and the combined percentile buffer.
+const MAX_RTT_SAMPLES: usize = 256 * 1024 * 1024 / (2 * size_of::<u64>());
 
-fn rtt_buffer(connections: usize, requests: usize) -> Result<Vec<Duration>> {
+fn rtt_buffer(connections: usize, requests: usize) -> Result<Vec<u64>> {
     let count = connections
         .checked_mul(requests)
         .ok_or_else(|| anyhow!("RTT sample count overflow"))?;
@@ -36,260 +35,262 @@ fn rtt_buffer(connections: usize, requests: usize) -> Result<Vec<Duration>> {
 
     let mut samples = Vec::new();
     samples.try_reserve_exact(count)?;
-    samples.resize(count, Duration::ZERO);
+
     Ok(samples)
 }
 
-fn rtt_percentiles_us(samples: &mut [Duration]) -> Result<[f64; 4]> {
+fn rtt_percentiles_us(samples: &mut [u64]) -> Result<[f64; 4]> {
     ensure!(!samples.is_empty(), "no RTT samples");
     samples.sort_unstable();
 
     // Compute one-based nearest ranks in u64 to avoid overflow on 32-bit targets.
     let percentiles = [500, 950, 990, 999].map(|permille: u64| {
         let rank = (samples.len() as u64 * permille).div_ceil(1000);
-        samples[rank as usize - 1].as_secs_f64() * 1e6
+        samples[rank as usize - 1] as f64 / 1000.
     });
 
     Ok(percentiles)
 }
 
-fn warmup(
-    load: &EchoLoad,
-    mut stream: &TcpStream,
-    request: &mut [u8],
+#[derive(Debug)]
+struct Sample {
+    finished: Instant,
+    blocks: u64,
+    rtts: Vec<u64>,
+}
+
+async fn stream_blocks(
+    stream: &mut TcpStream,
+    chunk: &mut [u8],
+    expected: &mut [u8],
     reply: &mut [u8],
+    count: u32,
+    warmup: Duration,
 ) -> Result<u64> {
-    if let Some(traffic) = load.traffic {
-        return traffic.warmup_client(stream);
-    }
+    let (mut reader, mut writer) = stream.split();
+    let is_warmup = !warmup.is_zero();
 
-    let duration = Duration::from_millis(load.warmup_ms);
-    let start = Instant::now();
-    let mut blocks = 0;
-    request.fill(TCP_WARMUP);
+    let send = async {
+        if is_warmup {
+            chunk.fill(TCP_WARMUP);
+            let start = Instant::now();
 
-    loop {
-        if !load.streaming_echo {
-            stream.write_all(request)?;
+            loop {
+                timed(writer.write_all(chunk)).await?;
+
+                if start.elapsed() >= warmup {
+                    break;
+                }
+            }
+
+            chunk.fill(TCP_WARMUP_END);
+            timed(writer.write_all(chunk)).await?;
+        } else {
+            for seq in 0..count {
+                mark_chunk(chunk, seq);
+                timed(writer.write_all(chunk)).await?;
+            }
+
+            timed(writer.shutdown()).await?;
         }
 
-        stream.read_exact(reply)?;
+        Ok::<_, anyhow::Error>(())
+    };
 
-        if load.streaming_echo && reply.first() == Some(&TCP_WARMUP_END) {
-            ensure!(
-                reply.iter().all(|&b| b == TCP_WARMUP_END),
-                "invalid warmup marker"
-            );
-            break;
+    let receive = async {
+        if is_warmup {
+            expected.fill(TCP_WARMUP);
+            let mut blocks = 0;
+
+            loop {
+                timed(reader.read_exact(reply)).await?;
+
+                if reply.first() == Some(&TCP_WARMUP_END) {
+                    ensure!(
+                        reply.iter().all(|&b| b == TCP_WARMUP_END),
+                        "invalid warmup marker"
+                    );
+                    return Ok(blocks);
+                }
+
+                ensure!(reply == expected, "invalid warmup echo");
+                blocks += 1;
+            }
         }
 
-        ensure!(reply == request, "invalid warmup echo");
-        blocks += 1;
-
-        if !load.streaming_echo && start.elapsed() >= duration {
-            break;
+        for seq in 0..count {
+            mark_chunk(expected, seq);
+            timed(reader.read_exact(reply)).await?;
+            ensure!(reply == expected, "bad stream chunk {seq}");
         }
-    }
 
+        ensure!(
+            timed(reader.read(&mut [0])).await? == 0,
+            "trailing stream data"
+        );
+        Ok(0)
+    };
+
+    let (_, blocks) = tokio::try_join!(send, receive)?;
     Ok(blocks)
 }
 
-fn run(load: EchoLoad) -> Result<Value> {
+async fn client(
+    load: EchoLoad,
+    id: usize,
+    mut stream: TcpStream,
+    mut rtts: Vec<u64>,
+    warm: Option<Participant>,
+    ready: Participant,
+) -> Result<Sample> {
+    let proxy_stream = load.traffic.filter(|t| t.profile.is_streaming());
+    let size = if proxy_stream.is_some() {
+        0
+    } else {
+        load.payload_bytes
+    };
+    let mut request = vec![id as u8; size];
+    let mut reply = vec![0; size];
+    let mut chunk = vec![id as u8; if load.streaming_echo { size } else { 0 }];
+    let mut blocks = 0;
+
+    if load.traffic.is_some() {
+        let mut token = [0];
+        timed(stream.read_exact(&mut token)).await?;
+        ensure!(token == *b"R", "invalid upstream handshake");
+    }
+
+    if let Some(warm) = warm {
+        warm.wait().await?;
+        let duration = Duration::from_millis(load.warmup_ms);
+
+        if let Some(traffic) = load.traffic {
+            blocks = traffic.warmup_client(&mut stream).await?;
+        } else if load.streaming_echo {
+            blocks = stream_blocks(
+                &mut stream,
+                &mut chunk,
+                &mut request,
+                &mut reply,
+                0,
+                duration,
+            )
+            .await?;
+            chunk.fill(id as u8);
+        } else {
+            request.fill(TCP_WARMUP);
+            let start = Instant::now();
+
+            loop {
+                timed(stream.write_all(&request)).await?;
+                timed(stream.read_exact(&mut reply)).await?;
+                ensure!(reply == request, "invalid warmup echo");
+                blocks += 1;
+
+                if start.elapsed() >= duration {
+                    break;
+                }
+            }
+        }
+
+        request.fill(id as u8);
+    }
+
+    ready.wait().await?;
+
+    if load.streaming_echo {
+        stream_blocks(
+            &mut stream,
+            &mut chunk,
+            &mut request,
+            &mut reply,
+            load.requests_per_connection,
+            Duration::ZERO,
+        )
+        .await?;
+    } else if let Some(traffic) = proxy_stream {
+        traffic.client(&mut stream).await?;
+    } else {
+        for (seq, sample) in rtts.iter_mut().enumerate() {
+            request[0] = seq as u8;
+            let before = Instant::now();
+            timed(stream.write_all(&request)).await?;
+            timed(stream.read_exact(&mut reply)).await?;
+            *sample = u64::try_from(before.elapsed().as_nanos())?;
+            ensure!(
+                reply == request,
+                "bad echo on connection {id}, request {seq}"
+            );
+        }
+    }
+
+    let finished = Instant::now();
+
+    if load.traffic.is_some() && proxy_stream.is_none() {
+        timed(stream.shutdown()).await?;
+        ensure!(
+            timed(stream.read(&mut [0])).await? == 0,
+            "trailing proxy data"
+        );
+    }
+
+    Ok(Sample {
+        finished,
+        blocks,
+        rtts,
+    })
+}
+
+async fn run(load: EchoLoad) -> Result<Value> {
     ensure!(load.payload_bytes > 0, "empty payload");
     let proxy_stream = load.traffic.filter(|t| t.profile.is_streaming());
     let is_streaming = load.streaming_echo || proxy_stream.is_some();
     let requests = load.requests_per_connection as usize;
-
     let mut samples = if is_streaming {
         Vec::new()
     } else {
         rtt_buffer(load.connections, requests)?
     };
-    let mut streams = Vec::with_capacity(load.connections);
+    let mut socket = Value::Null;
+    let mut tasks = JoinSet::new();
+    let warm = (load.warmup_ms > 0).then(Gate::new);
+    let gate = Gate::new();
 
-    for _ in 0..load.connections {
-        let stream = TcpStream::connect_timeout(&load.address, TIMEOUT)?;
-        configure(&stream)?;
-        streams.push(stream);
+    for id in 0..load.connections {
+        let stream = connect(load.address).await?;
+
+        if id == 0 {
+            socket = sockets::client(&stream, libc::IPPROTO_TCP);
+        }
+
+        let rtts = if is_streaming {
+            Vec::new()
+        } else {
+            let mut rtts = rtt_buffer(1, requests)?;
+            rtts.resize(requests, 0);
+            rtts
+        };
+        let warm = warm.as_ref().map(Gate::participant);
+        tasks.spawn(client(load, id, stream, rtts, warm, gate.participant()));
     }
 
-    // Exclude the proxy's outgoing connection setup from every timed profile.
-    if load.traffic.is_some() {
-        for stream in &mut streams {
-            let mut ready = [0];
-            stream.read_exact(&mut ready)?;
-            ensure!(ready == *b"R", "invalid upstream handshake");
-        }
+    if let Some(warm) = warm {
+        warm.start(&mut tasks).await?;
     }
 
-    let socket = streams
-        .first()
-        .map(|s| sockets::client(s, libc::IPPROTO_TCP));
+    let mut completed = Vec::with_capacity(load.connections);
+    let start = gate.start(&mut tasks).await?;
+    let mut end = start;
+    let mut warmup_blocks = 0;
 
-    let load = &load;
-    let mut warmup_blocks = 0u64;
-    let mut total = Duration::ZERO;
-    let mut max = Duration::ZERO;
+    while let Some(result) = tasks.join_next().await {
+        let sample = result??;
+        warmup_blocks += sample.blocks;
+        end = end.max(sample.finished);
+        completed.push(sample.rtts);
+    }
 
-    let elapsed = thread::scope(|scope| -> Result<Duration> {
-        let (ready, waiting) = mpsc::channel();
-        let (warm_ready, warm_waiting) = mpsc::channel();
-        let mut workers = Vec::with_capacity(load.connections);
-        let mut chunks = samples.chunks_mut(requests.max(1));
-
-        for (id, mut stream) in streams.into_iter().enumerate() {
-            if load.streaming_echo {
-                let mut writer = stream.try_clone()?;
-                let ready = ready.clone();
-                let warm_ready = warm_ready.clone();
-
-                let sender = Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                    let mut chunk = vec![id as u8; load.payload_bytes];
-
-                    if load.warmup_ms > 0 {
-                        wait_for_start(warm_ready)?;
-                        chunk.fill(TCP_WARMUP);
-                        let duration = Duration::from_millis(load.warmup_ms);
-                        let start = Instant::now();
-
-                        loop {
-                            writer.write_all(&chunk)?;
-
-                            if start.elapsed() >= duration {
-                                break;
-                            }
-                        }
-
-                        // Drain the entire stream before releasing the measurement barrier.
-                        chunk.fill(TCP_WARMUP_END);
-                        writer.write_all(&chunk)?;
-                        chunk.fill(id as u8);
-                    } else {
-                        drop(warm_ready);
-                    }
-
-                    wait_for_start(ready)?;
-
-                    for seq in 0..load.requests_per_connection {
-                        mark_chunk(&mut chunk, seq);
-                        writer.write_all(&chunk)?;
-                    }
-
-                    writer.shutdown(Shutdown::Write)?;
-                    Ok((Duration::ZERO, Duration::ZERO, Instant::now(), 0))
-                })?;
-
-                workers.push(sender);
-            }
-
-            let ready = ready.clone();
-            let warm_ready = warm_ready.clone();
-            let rtts = chunks.next().unwrap_or_default();
-
-            let worker = Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                let size = if proxy_stream.is_some() {
-                    0
-                } else {
-                    load.payload_bytes
-                };
-
-                let mut request = vec![id as u8; size];
-                let mut reply = vec![0; size];
-                let mut total = Duration::ZERO;
-                let mut max = Duration::ZERO;
-
-                let blocks = if load.warmup_ms > 0 {
-                    wait_for_start(warm_ready)?;
-                    let blocks = warmup(load, &stream, &mut request, &mut reply)?;
-                    request.fill(id as u8);
-                    blocks
-                } else {
-                    drop(warm_ready);
-                    0
-                };
-
-                wait_for_start(ready)?;
-
-                if load.streaming_echo {
-                    for seq in 0..load.requests_per_connection {
-                        mark_chunk(&mut request, seq);
-                        stream.read_exact(&mut reply)?;
-                        ensure!(
-                            reply == request,
-                            "bad stream on connection {id}, chunk {seq}"
-                        );
-                    }
-
-                    ensure!(stream.read(&mut [0])? == 0, "trailing stream data");
-                    return Ok((total, max, Instant::now(), blocks));
-                }
-
-                if let Some(traffic) = proxy_stream {
-                    traffic.client(&stream)?;
-                    return Ok((total, max, Instant::now(), blocks));
-                }
-
-                for (seq, sample) in rtts.iter_mut().enumerate() {
-                    request[0] = seq as u8;
-                    let before = Instant::now();
-                    stream.write_all(&request)?;
-                    stream.read_exact(&mut reply)?;
-                    let rtt = before.elapsed();
-
-                    ensure!(
-                        reply == request,
-                        "bad echo on connection {id}, request {seq}"
-                    );
-
-                    *sample = rtt;
-                    total += rtt;
-                    max = max.max(rtt);
-                }
-
-                let finished = Instant::now();
-
-                if load.traffic.is_some() {
-                    stream.shutdown(Shutdown::Write)?;
-                    ensure!(stream.read(&mut [0])? == 0, "trailing proxy data");
-                }
-
-                Ok((total, max, finished, blocks))
-            })?;
-
-            workers.push(worker);
-        }
-
-        drop(ready);
-        drop(warm_ready);
-        let warm_starts: Vec<_> = warm_waiting.into_iter().collect();
-
-        for start in warm_starts {
-            start.send(())?;
-        }
-
-        // If a thread fails to start, closing the channel unblocks the waiting threads.
-        let starts: Vec<_> = waiting.into_iter().collect();
-        ensure!(starts.len() == workers.len(), "TCP warmup failed");
-        let before = Instant::now();
-
-        for start in starts {
-            start.send(())?;
-        }
-
-        let mut end = before;
-
-        for worker in workers {
-            let result = worker.join().map_err(|_| anyhow!("load thread panicked"))?;
-            let (sum, peak, finished, blocks) = result?;
-            warmup_blocks += blocks;
-            total += sum;
-            max = max.max(peak);
-            end = end.max(finished);
-        }
-
-        Ok(end - before)
-    })?;
-
+    let elapsed = end - start;
     let count = load.connections as u64 * u64::from(load.requests_per_connection);
     let seconds = elapsed.as_secs_f64();
 
@@ -311,7 +312,15 @@ fn run(load: EchoLoad) -> Result<Value> {
         }));
     }
 
+    for mut rtts in completed {
+        samples.append(&mut rtts);
+    }
+
+    let total_ns: u128 = samples.iter().copied().map(u128::from).sum();
     let [p50, p95, p99, p999] = rtt_percentiles_us(&mut samples)?;
+    let max = samples
+        .last()
+        .ok_or_else(|| anyhow!("missing RTT samples"))?;
 
     Ok(json!({
         "socket": socket,
@@ -320,12 +329,12 @@ fn run(load: EchoLoad) -> Result<Value> {
         "elapsed_s": seconds,
         "requests_per_s": count as f64 / seconds,
         "payload_bytes_per_s_each_way": count as f64 * load.payload_bytes as f64 / seconds,
-        "mean_rtt_us": total.as_secs_f64() * 1e6 / count as f64,
+        "mean_rtt_us": total_ns as f64 / 1000. / count as f64,
         "p50_rtt_us": p50,
         "p95_rtt_us": p95,
         "p99_rtt_us": p99,
         "p999_rtt_us": p999,
-        "max_rtt_us": max.as_secs_f64() * 1e6,
+        "max_rtt_us": *max as f64 / 1000.,
     }))
 }
 
@@ -336,7 +345,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
-    use std::time::Duration;
 
     use anyhow::{Result, anyhow};
     use net_benches::EchoLoad;
@@ -350,9 +358,7 @@ mod tests {
     fn nearest_ranks_span_all_connections() -> Result<()> {
         let mut samples = rtt_buffer(2, 501)?;
 
-        for (index, sample) in samples.iter_mut().rev().enumerate() {
-            *sample = Duration::from_nanos((index as u64 + 1) * 1000 + 250);
-        }
+        samples.extend((1..=1002_u64).rev().map(|index| index * 1000 + 250));
 
         let actual = rtt_percentiles_us(&mut samples)?;
         let expected = [501.25, 952.25, 992.25, 1001.25];
@@ -374,8 +380,8 @@ mod tests {
 
     const RTT_KEYS: [&str; 4] = ["p50_rtt_us", "p95_rtt_us", "p99_rtt_us", "p999_rtt_us"];
 
-    #[test]
-    fn single_echo_reports_max_at_every_percentile() -> Result<()> {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_echo_reports_max_at_every_percentile() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
 
         let load = EchoLoad {
@@ -397,7 +403,7 @@ mod tests {
             Ok(())
         });
 
-        let metrics = run(load)?;
+        let metrics = run(load).await?;
         peer.join().map_err(|_| anyhow!("peer panicked"))??;
 
         for key in RTT_KEYS {
@@ -407,8 +413,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn sends_all_chunks_before_waiting_for_echo() -> Result<()> {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sends_all_chunks_before_waiting_for_echo() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
 
         let load = EchoLoad {
@@ -431,7 +437,7 @@ mod tests {
             Ok(())
         });
 
-        let metrics = run(load)?;
+        let metrics = run(load).await?;
         peer.join().map_err(|_| anyhow!("peer panicked"))??;
         assert_eq!(metrics["uploaded_bytes"], 65536);
         assert_eq!(metrics["downloaded_bytes"], 65536);

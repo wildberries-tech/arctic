@@ -1,23 +1,25 @@
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::sync::mpsc;
-use std::thread::{self, Builder};
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, ensure};
-use net_benches::traffic::{TIMEOUT, configure, run_loadgen, wait_for_start};
+use anyhow::{Context, Result, ensure};
+use net_benches::loadgen::{Gate, Participant, connect, run_loadgen, timed};
 use net_benches::{SendLoad, sockets};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 
 fn main() -> Result<()> {
     run_loadgen(run)
 }
 
-fn drain_warmup(stream: &mut TcpStream, buffer: &mut [u8], expected: &[u8]) -> Result<u64> {
+async fn drain_warmup(
+    stream: &mut (impl AsyncRead + Unpin),
+    buffer: &mut [u8],
+    expected: &[u8],
+) -> Result<u64> {
     let mut bytes = 0;
 
     loop {
-        let n = stream.read(buffer)?;
+        let n = timed(stream.read(buffer)).await?;
         ensure!(n > 0, "EOF before warmup marker");
 
         // Only 0x5a precedes R. No timed data can follow it until we send S.
@@ -37,84 +39,81 @@ fn drain_warmup(stream: &mut TcpStream, buffer: &mut [u8], expected: &[u8]) -> R
     }
 }
 
-fn run(load: SendLoad) -> Result<Value> {
+async fn receive(
+    mut stream: impl AsyncRead + Unpin,
+    participant: Participant,
+    has_warmup: bool,
+    mut remaining: usize,
+) -> Result<(Instant, u64)> {
+    let mut buffer = vec![0; 65536];
+    let expected = vec![0x5a; buffer.len()];
+
+    let warmup_bytes = if has_warmup {
+        drain_warmup(&mut stream, &mut buffer, &expected).await?
+    } else {
+        0
+    };
+
+    participant.wait().await?;
+
+    while remaining > 0 {
+        let n = remaining.min(buffer.len());
+        timed(stream.read_exact(&mut buffer[..n])).await?;
+        ensure!(buffer[..n] == expected[..n], "invalid payload");
+        remaining -= n;
+    }
+
+    let finished = Instant::now();
+    let n = timed(stream.read(&mut [0])).await?;
+    ensure!(n == 0, "unexpected trailing bytes");
+    Ok((finished, warmup_bytes))
+}
+
+async fn run(load: SendLoad) -> Result<Value> {
     let mut streams = Vec::with_capacity(load.connections);
 
     for _ in 0..load.connections {
-        let stream = TcpStream::connect_timeout(&load.address, TIMEOUT)?;
-        configure(&stream)?;
-        streams.push(stream);
+        streams.push(connect(load.address).await?);
     }
 
-    let mut control = streams.first().context("no TCP streams")?.try_clone()?;
+    let mut streams = streams.into_iter();
+    let mut first = streams.next().context("no TCP streams")?;
+    let has_warmup = load.warmup_ms > 0;
 
-    if load.warmup_ms == 0 {
+    if !has_warmup {
         let mut token = [0];
-        control.read_exact(&mut token)?;
+        timed(first.read_exact(&mut token)).await?;
         ensure!(token == *b"R", "invalid ready handshake");
     }
-    let socket = sockets::client(&control, libc::IPPROTO_TCP);
 
-    let (elapsed, warmup_bytes) = thread::scope(|scope| -> Result<_> {
-        let (ready, waiting) = mpsc::channel();
-        let mut workers = Vec::with_capacity(load.connections);
+    let socket = sockets::client(&first, libc::IPPROTO_TCP);
+    let (reader, mut control) = first.into_split();
+    let gate = Gate::new();
+    let mut tasks = JoinSet::new();
+    let bytes = load.bytes_per_connection;
+    tasks.spawn(receive(reader, gate.participant(), has_warmup, bytes));
 
-        for mut stream in streams {
-            let ready = ready.clone();
+    for stream in streams {
+        tasks.spawn(receive(stream, gate.participant(), has_warmup, bytes));
+    }
 
-            let worker = Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                let mut buffer = vec![0; 65536];
-                let expected = vec![0x5a; buffer.len()];
+    if has_warmup {
+        timed(control.write_all(b"W")).await?;
+    }
 
-                let warmup_bytes = if load.warmup_ms > 0 {
-                    drain_warmup(&mut stream, &mut buffer, &expected)?
-                } else {
-                    0
-                };
+    gate.start(&mut tasks).await?;
+    let start = Instant::now();
+    timed(control.write_all(b"S")).await?;
+    let mut last = start;
+    let mut warmup_bytes = 0;
 
-                wait_for_start(ready)?;
-                let mut remaining = load.bytes_per_connection;
+    while let Some(result) = tasks.join_next().await {
+        let (finished, bytes) = result??;
+        last = last.max(finished);
+        warmup_bytes += bytes;
+    }
 
-                while remaining > 0 {
-                    let n = remaining.min(buffer.len());
-                    stream.read_exact(&mut buffer[..n])?;
-                    ensure!(buffer[..n] == expected[..n], "invalid payload");
-                    remaining -= n;
-                }
-
-                let finished = Instant::now();
-                ensure!(stream.read(&mut [0])? == 0, "unexpected trailing bytes");
-                Ok((finished, warmup_bytes))
-            })?;
-
-            workers.push(worker);
-        }
-
-        if load.warmup_ms > 0 {
-            control.write_all(b"W")?;
-        }
-
-        drop(ready);
-        let signals: Vec<_> = waiting.into_iter().collect();
-        ensure!(signals.len() == load.connections, "missing receiver");
-
-        for signal in signals {
-            signal.send(())?;
-        }
-
-        let start = Instant::now();
-        control.write_all(b"S")?;
-        let mut last = start;
-        let mut warmup_bytes = 0;
-
-        for worker in workers {
-            let (finished, bytes) = worker.join().map_err(|_| anyhow!("receiver panicked"))??;
-            last = last.max(finished);
-            warmup_bytes += bytes;
-        }
-
-        Ok((last.duration_since(start), warmup_bytes))
-    })?;
+    let elapsed = last.duration_since(start);
 
     Ok(json!({
         "socket": socket, "received_bytes": load.connections * load.bytes_per_connection,

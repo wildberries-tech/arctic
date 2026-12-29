@@ -6,7 +6,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use net_benches::{BufferMode, HalfClose, ProxyProfile, Runtime, SendMode};
+use net_benches::{
+    BufferMode, DEFAULT_LOADGEN_THREADS, HalfClose, ProxyProfile, Runtime, SendMode,
+    validate_loadgen_threads,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -69,6 +72,7 @@ struct Machines {
 struct Measurement {
     repetitions: usize,
     warmup_ms: u64,
+    loadgen_threads: usize,
 }
 
 impl Default for Measurement {
@@ -76,6 +80,7 @@ impl Default for Measurement {
         Self {
             repetitions: 1,
             warmup_ms: 0,
+            loadgen_threads: DEFAULT_LOADGEN_THREADS,
         }
     }
 }
@@ -378,6 +383,10 @@ fn validate_list<T: PartialEq>(values: &[T], name: &str) -> Result<()> {
 }
 
 impl Config {
+    pub fn loadgen_threads(&self) -> usize {
+        self.measurement.loadgen_threads
+    }
+
     pub fn warmup_ms(&self) -> u64 {
         self.measurement.warmup_ms
     }
@@ -397,6 +406,7 @@ impl Config {
             "measurement.warmup_ms must be in 0..=60000"
         );
 
+        validate_loadgen_threads(self.loadgen_threads())?;
         ensure!(!self.runs.is_empty(), "no enabled scenarios");
         self.machines.loadgen.validate(Role::Loadgen)?;
         self.machines.server.validate(Role::Server)?;
@@ -409,6 +419,15 @@ impl Config {
             for &level in levels {
                 self.expand(i, run, level, &mut plans)
                     .with_context(|| format!("run {}, concurrency {level}", i + 1))?;
+            }
+        }
+
+        // In UDP send the load generator is a service rather than the driver.
+        for plan in &mut plans {
+            let workers = std::iter::once(&mut plan.driver).chain(&mut plan.services);
+
+            for worker in workers.filter(|worker| worker.role == Role::Loadgen) {
+                worker.params["loadgen_threads"] = self.loadgen_threads().into();
             }
         }
 
@@ -471,7 +490,19 @@ mod tests {
 
         assert_eq!(config.repetitions(), 1);
         assert_eq!(config.warmup_ms(), 0);
+        assert_eq!(config.loadgen_threads(), 4);
         assert_eq!(schedule(&plans, config.repetitions()), expected);
+    }
+
+    #[test_case(0, false)]
+    #[test_case(1, true)]
+    #[test_case(256, true)]
+    #[test_case(257, false)]
+    fn loadgen_thread_limits(threads: i64, is_valid: bool) {
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        input["measurement"]["loadgen_threads"] = threads.into();
+        let config: Config = input.try_into().expect("valid config syntax");
+        assert_eq!(config.plans().is_ok(), is_valid);
     }
 
     #[test_case(0, true)]

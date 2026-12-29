@@ -1,13 +1,14 @@
-use std::io::ErrorKind;
-use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
-use std::sync::mpsc;
-use std::thread::{self, Builder};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
-use net_benches::traffic::{TIMEOUT, UDP_WARMUP, run_loadgen, wait_for_start};
+use net_benches::loadgen::{Gate, Participant, run_loadgen, timed};
+use net_benches::traffic::{TIMEOUT, UDP_WARMUP};
 use net_benches::{UdpLoad, client_address, sockets};
 use serde_json::{Value, json};
+use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
+use tokio::time::timeout_at;
 
 #[derive(Debug, Default)]
 struct Sample {
@@ -22,7 +23,7 @@ fn main() -> Result<()> {
     run_loadgen(run)
 }
 
-fn exchange(
+async fn exchange(
     socket: &UdpSocket,
     request: &mut [u8],
     reply: &mut [u8],
@@ -32,41 +33,41 @@ fn exchange(
 ) -> Result<Option<Duration>> {
     request[4..8].copy_from_slice(&seq.to_be_bytes());
     let start = Instant::now();
-    ensure!(socket.send(request)? == request.len(), "short UDP send");
-    let mut has_stale = false;
-    let mut received = None;
+    let deadline = start
+        .checked_add(timeout)
+        .ok_or_else(|| anyhow!("invalid UDP timeout"))?;
 
-    loop {
-        let n = match socket.recv(reply) {
-            Ok(n) => n,
-            Err(e) => match e.kind() {
-                ErrorKind::WouldBlock | ErrorKind::TimedOut => break,
-                _ => return Err(e.into()),
-            },
+    let sent = timed(socket.send(request)).await?;
+    ensure!(sent == request.len(), "short UDP send");
+
+    while Instant::now() < deadline {
+        let Ok(received) = timeout_at(deadline.into(), socket.recv(reply)).await else {
+            break;
         };
 
-        let rtt = start.elapsed();
+        let n = received?;
+        let now = Instant::now();
+
+        // A ready socket can win the race with an expired Tokio timer.
+        if now > deadline {
+            break;
+        }
+
         ensure!(n == request.len(), "invalid UDP reply size");
         let is_late_warmup = reply[0] & UDP_WARMUP != 0 && request[0] & UDP_WARMUP == 0;
 
-        ensure!(
-            is_late_warmup || reply[..4] == request[..4],
-            "invalid UDP client id"
-        );
+        if is_late_warmup {
+            reply[0] &= !UDP_WARMUP;
+        }
 
-        if is_late_warmup || reply[4..8] < request[4..8] {
-            if !is_late_warmup {
-                *stale += 1;
-            }
+        ensure!(reply[..4] == request[..4], "invalid UDP client id");
 
-            let remaining = timeout.saturating_sub(rtt);
+        if is_late_warmup {
+            continue;
+        }
 
-            if remaining.is_zero() {
-                break;
-            }
-
-            socket.set_read_timeout(Some(remaining))?;
-            has_stale = true;
+        if reply[4..8] < request[4..8] {
+            *stale += 1;
             continue;
         }
 
@@ -75,169 +76,143 @@ fn exchange(
             "invalid UDP echo for request {seq}"
         );
 
-        if rtt <= timeout {
-            received = Some(rtt);
-        }
-
-        break;
+        return Ok(Some(now - start));
     }
 
-    if has_stale {
-        socket.set_read_timeout(Some(timeout))?;
-    }
-
-    Ok(received)
+    Ok(None)
 }
 
-fn run(load: UdpLoad) -> Result<Value> {
+async fn client(
+    load: UdpLoad,
+    id: usize,
+    socket: UdpSocket,
+    warm_ready: Option<Participant>,
+    ready: Participant,
+) -> Result<(Sample, Instant)> {
+    let timeout = Duration::from_millis(load.timeout_ms);
+    let mut request = vec![id as u8; load.payload_bytes];
+    request[..4].copy_from_slice(&(id as u32).to_be_bytes());
+
+    // One extra byte detects an oversized reply even if recv truncates it.
+    let mut reply = vec![0; load.payload_bytes + 1];
+    let mut sample = Sample::default();
+
+    if let Some(warm_ready) = warm_ready {
+        let warmup = Duration::from_millis(load.warmup_ms);
+        request[0] |= UDP_WARMUP;
+        warm_ready.wait().await?;
+        let start = Instant::now();
+        let mut stale = 0;
+
+        loop {
+            let remaining = warmup.saturating_sub(start.elapsed());
+
+            if remaining.is_zero() && sample.warmup_sent != 0 {
+                break;
+            }
+
+            let seq = sample.warmup_sent as u32;
+            let limit = timeout.min(remaining);
+            exchange(&socket, &mut request, &mut reply, seq, limit, &mut stale).await?;
+            sample.warmup_sent += 1;
+        }
+
+        request[0] &= !UDP_WARMUP;
+    }
+
+    ready.wait().await?;
+    let mut last_reply = Instant::now();
+
+    for seq in 0..load.requests_per_client {
+        let rtt = exchange(
+            &socket,
+            &mut request,
+            &mut reply,
+            seq,
+            timeout,
+            &mut sample.stale,
+        )
+        .await?;
+
+        if let Some(rtt) = rtt {
+            sample.replies += 1;
+            sample.total += rtt;
+            sample.max = sample.max.max(rtt);
+            last_reply = Instant::now();
+        }
+
+        ensure!(
+            last_reply.elapsed() < TIMEOUT.max(timeout),
+            "UDP client {id} stopped receiving replies"
+        );
+    }
+
+    Ok((sample, Instant::now()))
+}
+
+async fn run(load: UdpLoad) -> Result<Value> {
     ensure!(
         (8..=65507).contains(&load.payload_bytes),
         "invalid UDP payload size"
     );
 
     ensure!(load.clients <= 1 << 31, "UDP client id overlaps warmup bit");
-    let warmup = Duration::from_millis(load.warmup_ms);
-    let timeout = Duration::from_millis(load.timeout_ms);
-    let mut total = Sample::default();
+    ensure!(load.timeout_ms > 0, "invalid UDP timeout");
     let mut settings = Value::Null;
+    let mut tasks = JoinSet::new();
+    let warm_gate = (load.warmup_ms != 0).then(Gate::new);
+    let gate = Gate::new();
 
-    let elapsed = thread::scope(|scope| -> Result<Duration> {
-        let (warm_ready, warm_waiting) = mpsc::channel();
-        let (ready, waiting) = mpsc::channel();
-        let mut workers = Vec::with_capacity(load.clients);
+    for id in 0..load.clients {
+        let local = if let Some(local) = load.local {
+            client_address(local, id)?
+        } else if load.address.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        };
 
-        for id in 0..load.clients {
-            let socket = if let Some(local) = load.local {
-                UdpSocket::bind(client_address(local, id)?)?
-            } else if load.address.is_ipv4() {
-                UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
-            } else {
-                UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?
-            };
+        let peer = if load.local.is_some() {
+            client_address(load.address, id)?
+        } else {
+            load.address
+        };
 
-            let peer = if load.local.is_some() {
-                client_address(load.address, id)?
-            } else {
-                load.address
-            };
+        let socket = timed(UdpSocket::bind(local)).await?;
+        timed(socket.connect(peer)).await?;
 
-            socket.connect(peer)?;
-            socket.set_read_timeout(Some(timeout))?;
-            socket.set_write_timeout(Some(TIMEOUT))?;
-
-            if id == 0 {
-                settings = sockets::client(&socket, libc::IPPROTO_UDP);
-            }
-
-            let ready = ready.clone();
-            let warm_ready = (!warmup.is_zero()).then(|| warm_ready.clone());
-
-            let worker = Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                let mut request = vec![id as u8; load.payload_bytes];
-                request[..4].copy_from_slice(&(id as u32).to_be_bytes());
-
-                // One extra byte detects an oversized reply even if recv truncates it.
-                let mut reply = vec![0; load.payload_bytes + 1];
-                let mut sample = Sample::default();
-
-                if let Some(warm_ready) = warm_ready {
-                    wait_for_start(warm_ready)?;
-                    request[0] |= UDP_WARMUP;
-                    let start = Instant::now();
-                    let mut stale = 0;
-
-                    loop {
-                        let remaining = warmup.saturating_sub(start.elapsed());
-
-                        if remaining.is_zero() && sample.warmup_sent != 0 {
-                            break;
-                        }
-
-                        let limit = timeout.min(remaining.max(Duration::from_micros(1)));
-
-                        if limit < timeout {
-                            socket.set_read_timeout(Some(limit))?;
-                        }
-
-                        let seq = sample.warmup_sent as u32;
-                        exchange(&socket, &mut request, &mut reply, seq, limit, &mut stale)?;
-                        sample.warmup_sent += 1;
-                    }
-
-                    request[0] &= !UDP_WARMUP;
-                    socket.set_read_timeout(Some(timeout))?;
-                }
-
-                wait_for_start(ready)?;
-                let mut last_reply = Instant::now();
-
-                for seq in 0..load.requests_per_client {
-                    let rtt = exchange(
-                        &socket,
-                        &mut request,
-                        &mut reply,
-                        seq,
-                        timeout,
-                        &mut sample.stale,
-                    )?;
-
-                    if let Some(rtt) = rtt {
-                        sample.replies += 1;
-                        sample.total += rtt;
-                        sample.max = sample.max.max(rtt);
-                        last_reply = Instant::now();
-                    }
-
-                    ensure!(
-                        last_reply.elapsed() < TIMEOUT.max(timeout),
-                        "UDP client {id} stopped receiving replies"
-                    );
-                }
-
-                Ok((sample, Instant::now()))
-            })?;
-
-            workers.push(worker);
+        if id == 0 {
+            settings = sockets::client(&socket, libc::IPPROTO_UDP);
         }
 
-        drop(warm_ready);
-        drop(ready);
-        let warm_starts: Vec<_> = warm_waiting.into_iter().collect();
+        let warm_ready = warm_gate.as_ref().map(Gate::participant);
+        let ready = gate.participant();
+        tasks.spawn(client(load, id, socket, warm_ready, ready));
+    }
 
-        for start in warm_starts {
-            start.send(())?;
-        }
+    if let Some(warm_gate) = warm_gate {
+        warm_gate.start(&mut tasks).await?;
+    }
 
-        let starts: Vec<_> = waiting.into_iter().collect();
-        let before = Instant::now();
+    let before = gate.start(&mut tasks).await?;
+    let mut end = before;
+    let mut total = Sample::default();
 
-        for start in starts {
-            start.send(())?;
-        }
+    while let Some(result) = tasks.join_next().await {
+        let (sample, finished) = result??;
+        total.warmup_sent += sample.warmup_sent;
+        total.replies += sample.replies;
+        total.stale += sample.stale;
+        total.total += sample.total;
+        total.max = total.max.max(sample.max);
+        end = end.max(finished);
+    }
 
-        let mut end = before;
-
-        for worker in workers {
-            let (sample, finished) = worker
-                .join()
-                .map_err(|_| anyhow!("UDP client panicked"))??;
-
-            total.warmup_sent += sample.warmup_sent;
-            total.replies += sample.replies;
-            total.stale += sample.stale;
-            total.total += sample.total;
-            total.max = total.max.max(sample.max);
-            end = end.max(finished);
-        }
-
-        Ok(end - before)
-    })?;
-
+    ensure!(total.replies > 0, "no valid UDP replies");
     let sent = load.clients as u64 * u64::from(load.requests_per_client);
     let lost = sent - total.replies;
-    let seconds = elapsed.as_secs_f64();
+    let seconds = (end - before).as_secs_f64();
     let rate = total.replies as f64 / seconds;
-    ensure!(total.replies > 0, "no valid UDP replies");
 
     Ok(json!({
         "socket": settings,
@@ -259,20 +234,18 @@ fn run(load: UdpLoad) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::UdpSocket;
-    use std::thread;
     use std::time::Duration;
 
-    use anyhow::{Result, anyhow};
+    use anyhow::Result;
     use net_benches::UdpLoad;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
 
     use super::run;
 
-    #[test]
-    fn late_warmup_is_not_a_reply_or_stale() -> Result<()> {
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
-        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_warmup_is_not_a_reply_or_stale() -> Result<()> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
         let load = UdpLoad {
             address: socket.local_addr()?,
             local: None,
@@ -283,21 +256,21 @@ mod tests {
             payload_bytes: 8,
         };
 
-        let peer = thread::spawn(move || -> Result<()> {
+        let peer = async {
             let mut warmup = [0; 8];
             let mut measured = [0; 8];
-            let (_, addr) = socket.recv_from(&mut warmup)?;
-            let (_, next) = socket.recv_from(&mut measured)?;
+            let (_, addr) = socket.recv_from(&mut warmup).await?;
+            let (_, next) = socket.recv_from(&mut measured).await?;
             assert_eq!(addr, next);
             assert_eq!(warmup[0], 0x80);
             assert_eq!(measured[0], 0);
-            socket.send_to(&warmup, addr)?;
-            socket.send_to(&measured, addr)?;
+            socket.send_to(&warmup, addr).await?;
+            socket.send_to(&measured, addr).await?;
             Ok(())
-        });
+        };
 
-        let result = run(load)?;
-        peer.join().map_err(|_| anyhow!("UDP peer panicked"))??;
+        let test = async { tokio::try_join!(run(load), peer) };
+        let (result, ()) = timeout(Duration::from_secs(2), test).await??;
         assert_eq!(result["warmup_sent"], 1);
         assert_eq!(result["sent"], 1);
         assert_eq!(result["replies"], 1);
@@ -306,11 +279,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn late_echo_does_not_satisfy_the_next_request() -> Result<()> {
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
-        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_echo_does_not_satisfy_the_next_request() -> Result<()> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
         let load = UdpLoad {
             address: socket.local_addr()?,
             local: None,
@@ -321,18 +292,18 @@ mod tests {
             payload_bytes: 8,
         };
 
-        let peer = thread::spawn(move || -> Result<()> {
+        let peer = async {
             let mut first = [0; 8];
             let mut second = [0; 8];
-            let (_, addr) = socket.recv_from(&mut first)?;
-            socket.recv_from(&mut second)?;
-            socket.send_to(&first, addr)?;
-            socket.send_to(&second, addr)?;
+            let (_, addr) = socket.recv_from(&mut first).await?;
+            socket.recv_from(&mut second).await?;
+            socket.send_to(&first, addr).await?;
+            socket.send_to(&second, addr).await?;
             Ok(())
-        });
+        };
 
-        let result = run(load)?;
-        peer.join().map_err(|_| anyhow!("UDP peer panicked"))??;
+        let test = async { tokio::try_join!(run(load), peer) };
+        let (result, ()) = timeout(Duration::from_secs(2), test).await??;
         assert_eq!(result["warmup_sent"], 0);
         assert_eq!(result["lost"], 1);
         assert_eq!(result["replies"], 1);

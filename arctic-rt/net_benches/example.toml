@@ -17,6 +17,7 @@ ip = "10.0.0.3"
 [measurement]
 repetitions = 5
 warmup_ms = 3000
+loadgen_threads = 4
 
 [scenarios.send_zc]
 enabled = false

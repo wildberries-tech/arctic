@@ -147,7 +147,7 @@ pub struct ChurnLoad {
     pub response_bytes: Option<usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct EchoLoad {
     #[serde(default)]
     pub warmup_ms: u64,
@@ -331,6 +331,20 @@ pub struct BufferServer {
     pub buffer_bytes: usize,
     pub mode: BufferMode,
 }
+
+pub const DEFAULT_LOADGEN_THREADS: usize = 4;
+
+pub fn validate_loadgen_threads(threads: usize) -> Result<()> {
+    anyhow::ensure!(
+        (1..=256).contains(&threads),
+        "measurement.loadgen_threads must be in 1..=256"
+    );
+
+    Ok(())
+}
+
+#[cfg(feature = "workers")]
+pub mod loadgen;
 
 pub const SOCKET_TIMEOUT_SECS: u64 = 10;
 pub const TCP_BUFFER_BYTES: usize = 16 * 1024;

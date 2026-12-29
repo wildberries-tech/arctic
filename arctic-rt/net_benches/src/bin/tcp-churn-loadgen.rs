@@ -1,14 +1,15 @@
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
-use std::sync::{OnceLock, mpsc};
-use std::thread::{self, Builder};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Error, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use net_benches::ChurnLoad;
-use net_benches::traffic::{TIMEOUT, configure, run_loadgen, wait_for_start};
+use net_benches::loadgen::{Gate, Participant, run_loadgen, timed};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::sleep;
 
 // FIN cycles can leave both the client and the proxy with ports in TIME_WAIT.
 // Pace a limited extra burst across the warmup, allowing at least one cycle per worker.
@@ -56,18 +57,18 @@ fn reset(stream: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-fn cycle(load: ChurnLoad, request: &[u8], reply: &mut [u8]) -> Result<(Duration, Duration)> {
+async fn cycle(load: ChurnLoad, request: &[u8], reply: &mut [u8]) -> Result<(Duration, Duration)> {
     let before = Instant::now();
-    let mut stream = TcpStream::connect_timeout(&load.address, TIMEOUT)?;
+    let mut stream = timed(TcpStream::connect(load.address)).await?;
     let connect = before.elapsed();
-    configure(&stream)?;
+    stream.set_nodelay(true)?;
 
     if let Some(response_bytes) = load.response_bytes {
-        stream.write_all(request)?;
-        stream.shutdown(Shutdown::Write)?;
+        timed(stream.write_all(request)).await?;
+        timed(stream.shutdown()).await?;
         let start = Instant::now();
         let mut first = [0];
-        stream.read_exact(&mut first)?;
+        timed(stream.read_exact(&mut first)).await?;
         let first_byte = start.elapsed();
         let expected = !request.first().context("missing request tag")?;
         ensure!(first[0] == expected, "invalid first response byte");
@@ -75,7 +76,7 @@ fn cycle(load: ChurnLoad, request: &[u8], reply: &mut [u8]) -> Result<(Duration,
 
         while remaining > 0 {
             let n = remaining.min(reply.len());
-            stream.read_exact(&mut reply[..n])?;
+            timed(stream.read_exact(&mut reply[..n])).await?;
             ensure!(
                 reply[..n].iter().all(|&b| b == expected),
                 "invalid half-close response"
@@ -83,13 +84,16 @@ fn cycle(load: ChurnLoad, request: &[u8], reply: &mut [u8]) -> Result<(Duration,
             remaining -= n;
         }
 
-        ensure!(stream.read(&mut first)? == 0, "unexpected trailing data");
+        ensure!(
+            timed(stream.read(&mut first)).await? == 0,
+            "unexpected trailing data"
+        );
         return Ok((connect, first_byte));
     }
 
     if !request.is_empty() {
-        stream.write_all(request)?;
-        stream.read_exact(reply)?;
+        timed(stream.write_all(request)).await?;
+        timed(stream.read_exact(reply)).await?;
         ensure!(reply == request, "invalid echo");
     }
 
@@ -99,8 +103,11 @@ fn cycle(load: ChurnLoad, request: &[u8], reply: &mut [u8]) -> Result<(Duration,
     }
 
     // Wait for the peer's FIN so even an empty cycle exercises accept and close.
-    stream.shutdown(Shutdown::Write)?;
-    ensure!(stream.read(&mut [0])? == 0, "unexpected trailing data");
+    timed(stream.shutdown()).await?;
+    ensure!(
+        timed(stream.read(&mut [0])).await? == 0,
+        "unexpected trailing data"
+    );
     Ok((connect, Duration::ZERO))
 }
 
@@ -112,15 +119,9 @@ fn tag_request(load: ChurnLoad, request: &mut [u8], id: usize, seq: u8) {
     }
 }
 
-fn warmup(
-    load: ChurnLoad,
-    id: usize,
-    request: &mut [u8],
-    reply: &mut [u8],
-    failure: &OnceLock<Error>,
-) -> u64 {
+async fn warmup(load: ChurnLoad, id: usize, request: &mut [u8], reply: &mut [u8]) -> Result<u64> {
     if load.warmup_ms == 0 {
-        return 0;
+        return Ok(0);
     }
 
     let duration = Duration::from_millis(load.warmup_ms);
@@ -129,28 +130,18 @@ fn warmup(
     let mut completed = 0;
 
     for seq in 0..limit {
-        if failure.get().is_some() {
-            break;
-        }
-
         tag_request(load, request, id, seq as u8);
 
-        if let Err(error) = cycle(load, request, reply) {
-            let _ = failure.set(error.context(format!("client {id}, warmup cycle {seq}")));
-            break;
-        }
+        cycle(load, request, reply)
+            .await
+            .with_context(|| format!("client {id}, warmup cycle {seq}"))?;
 
         completed += 1;
         let target = duration * (seq + 1) / limit;
+        let delay = target.saturating_sub(start.elapsed());
 
-        while failure.get().is_none() {
-            let delay = target.saturating_sub(start.elapsed());
-
-            if delay.is_zero() {
-                break;
-            }
-
-            thread::sleep(delay.min(Duration::from_millis(50)));
+        if !delay.is_zero() {
+            sleep(delay).await;
         }
 
         if start.elapsed() >= duration {
@@ -158,10 +149,67 @@ fn warmup(
         }
     }
 
-    completed
+    Ok(completed)
 }
 
-fn run(load: ChurnLoad) -> Result<Value> {
+async fn client(
+    load: ChurnLoad,
+    id: usize,
+    participant: Participant,
+) -> Result<(Timings, Instant)> {
+    let mut request = vec![id as u8; load.payload_bytes];
+
+    let reply_size = load
+        .response_bytes
+        .map_or(load.payload_bytes, |n| n.min(16384));
+
+    let mut reply = vec![0; reply_size];
+
+    let mut timings = Timings {
+        warmup_connections: warmup(load, id, &mut request, &mut reply).await?,
+        ..Timings::default()
+    };
+
+    participant.wait().await?;
+
+    for seq in 0..load.cycles_per_client {
+        tag_request(load, &mut request, id, seq as u8);
+
+        let before = Instant::now();
+
+        let (connect, first_byte) = match cycle(load, &request, &mut reply).await {
+            Ok(result) => result,
+            Err(error) if load.response_bytes.is_some() => {
+                timings.errors += 1;
+
+                let is_incomplete = error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::UnexpectedEof);
+
+                timings.incomplete += u64::from(is_incomplete);
+
+                spawn_blocking(move || eprintln!("client {id}, cycle {seq}: {error:#}")).await?;
+
+                break;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("client {id}, cycle {seq}"));
+            }
+        };
+
+        timings.first_byte += first_byte;
+        timings.completed += 1;
+
+        let duration = before.elapsed();
+        timings.connect += connect;
+        timings.cycle += duration;
+        timings.longest = timings.longest.max(duration);
+    }
+
+    Ok((timings, Instant::now()))
+}
+
+async fn run(load: ChurnLoad) -> Result<Value> {
     ensure!(
         load.connections > 0 && load.cycles_per_client > 0,
         "empty churn workload"
@@ -181,113 +229,31 @@ fn run(load: ChurnLoad) -> Result<Value> {
         );
     }
 
-    let failure = OnceLock::new();
+    let gate = Gate::new();
+    let mut tasks = JoinSet::new();
+
+    for id in 0..load.connections {
+        tasks.spawn(client(load, id, gate.participant()));
+    }
+
+    let before = gate.start(&mut tasks).await?;
+    let mut end = before;
     let mut total = Timings::default();
 
-    let elapsed = thread::scope(|scope| -> Result<Duration> {
-        // Drop pending start senders before the scope joins workers on spawn failure.
-        let (ready, waiting) = mpsc::channel();
-        let mut workers = Vec::with_capacity(load.connections);
+    while let Some(result) = tasks.join_next().await {
+        let (timings, finished) = result??;
+        total.warmup_connections += timings.warmup_connections;
+        total.first_byte += timings.first_byte;
+        total.completed += timings.completed;
+        total.errors += timings.errors;
+        total.incomplete += timings.incomplete;
+        total.connect += timings.connect;
+        total.cycle += timings.cycle;
+        total.longest = total.longest.max(timings.longest);
+        end = end.max(finished);
+    }
 
-        for id in 0..load.connections {
-            let ready = ready.clone();
-            let failure = &failure;
-
-            let worker = Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                let mut request = vec![id as u8; load.payload_bytes];
-
-                let reply_size = load
-                    .response_bytes
-                    .map_or(load.payload_bytes, |n| n.min(16384));
-
-                let mut reply = vec![0; reply_size];
-
-                let mut timings = Timings {
-                    warmup_connections: warmup(load, id, &mut request, &mut reply, failure),
-                    ..Timings::default()
-                };
-
-                wait_for_start(ready)?;
-
-                for seq in 0..load.cycles_per_client {
-                    tag_request(load, &mut request, id, seq as u8);
-
-                    let before = Instant::now();
-
-                    let (connect, first_byte) = match cycle(load, &request, &mut reply) {
-                        Ok(result) => result,
-                        Err(error) if load.response_bytes.is_some() => {
-                            timings.errors += 1;
-
-                            let is_incomplete = error
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|e| e.kind() == ErrorKind::UnexpectedEof);
-
-                            timings.incomplete += u64::from(is_incomplete);
-                            eprintln!("client {id}, cycle {seq}: {error:#}");
-                            break;
-                        }
-                        Err(error) => {
-                            return Err(error).with_context(|| format!("client {id}, cycle {seq}"));
-                        }
-                    };
-
-                    timings.first_byte += first_byte;
-                    timings.completed += 1;
-
-                    let duration = before.elapsed();
-                    timings.connect += connect;
-                    timings.cycle += duration;
-                    timings.longest = timings.longest.max(duration);
-                }
-
-                Ok((timings, Instant::now()))
-            });
-
-            match worker {
-                Ok(worker) => workers.push(worker),
-                Err(error) => {
-                    let _ = failure.set(error.into());
-                    break;
-                }
-            }
-        }
-
-        drop(ready);
-        let starts: Vec<_> = waiting.into_iter().collect();
-
-        if let Some(error) = failure.get() {
-            return Err(anyhow!("{error:#}"));
-        }
-
-        ensure!(starts.len() == workers.len(), "churn client not ready");
-        let before = Instant::now();
-
-        for start in starts {
-            start.send(())?;
-        }
-
-        let mut end = before;
-
-        for worker in workers {
-            let result = worker
-                .join()
-                .map_err(|_| anyhow!("churn client panicked"))?;
-            let (timings, finished) = result?;
-            total.warmup_connections += timings.warmup_connections;
-            total.first_byte += timings.first_byte;
-            total.completed += timings.completed;
-            total.errors += timings.errors;
-            total.incomplete += timings.incomplete;
-            total.connect += timings.connect;
-            total.cycle += timings.cycle;
-            total.longest = total.longest.max(timings.longest);
-            end = end.max(finished);
-        }
-
-        Ok(end - before)
-    })?;
-
+    let elapsed = end - before;
     let count = total.completed;
     let seconds = elapsed.as_secs_f64();
 
@@ -331,6 +297,7 @@ mod tests {
     use net_benches::ChurnLoad;
     use net_benches::traffic::configure;
     use test_case::test_case;
+    use tokio::runtime::Runtime;
 
     use super::run;
 
@@ -372,7 +339,7 @@ mod tests {
             Ok(())
         });
 
-        let result = run(load)?;
+        let result = Runtime::new()?.block_on(run(load))?;
         peer.join().map_err(|_| anyhow!("test peer panicked"))??;
         assert_eq!(result["warmup_connections"], 1);
         assert_eq!(result["completed_connections"], 1);
@@ -405,7 +372,7 @@ mod tests {
             Ok(())
         });
 
-        let result = run(load)?;
+        let result = Runtime::new()?.block_on(run(load))?;
         peer.join().map_err(|_| anyhow!("test peer panicked"))??;
         assert_eq!(result["warmup_connections"], 0);
         assert_eq!(result["completed_connections"], 0);

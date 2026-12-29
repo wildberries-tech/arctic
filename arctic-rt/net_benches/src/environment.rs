@@ -132,6 +132,12 @@ impl Environment {
 
     fn build_fields(&self, is_feature: bool) -> Fields {
         let mut build = self.build.clone();
+        if let Some(version) = self.runtime_version(Runtime::Tokio) {
+            build.insert(
+                "Load generator".into(),
+                format!("Tokio {version}, multi-thread"),
+            );
+        }
 
         if is_feature {
             build.retain(|key, _| !key.starts_with("Runtime · ") || key == "Runtime · arctic-rt");
@@ -272,23 +278,25 @@ pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
 
         let read = if is_echo {
             format!(
-                "SO_RCVTIMEO up to {} ms per request",
+                "Tokio reply deadline {} ms per request",
                 plan.driver.params["timeout_ms"]
             )
         } else {
-            "one thread per stream, consecutive ports, orchestrator-controlled drain".into()
+            "one task per stream, consecutive ports, orchestrator-controlled drain".into()
         };
 
         settings.insert(
             "loadgen".into(),
-            format!("Connected UDP, SO_SNDTIMEO {SOCKET_TIMEOUT_SECS} s, {read}"),
+            format!("Connected UDP, Tokio send timeout {SOCKET_TIMEOUT_SECS} s, {read}"),
         );
 
         return settings;
     }
 
     let timeouts = format!("SO_RCVTIMEO and SO_SNDTIMEO {SOCKET_TIMEOUT_SECS} s");
-    let mut client = format!("TCP_NODELAY=1, connect timeout {SOCKET_TIMEOUT_SECS} s, {timeouts}");
+
+    let mut client =
+        format!("TCP_NODELAY=1, Tokio connect and I/O timeouts {SOCKET_TIMEOUT_SECS} s");
 
     if matches!(scenario, Scenario::Abrupt(_)) {
         client.push_str(", SO_LINGER enabled with zero timeout before close (RST)");

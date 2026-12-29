@@ -242,6 +242,7 @@ fn main() -> Result<()> {
             "started_unix_ms": started,
             "repetition": round + 1,
             "repetitions": repetitions,
+            "loadgen_threads": config.loadgen_threads(),
             "warmup_ms": config.warmup_ms(),
             "execution_order": step + 1,
             "run": scenario.settings(plan)?,

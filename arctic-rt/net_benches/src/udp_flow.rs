@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::{self, Builder};
+use std::thread::Builder;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -59,7 +59,7 @@ impl BurstCounts {
 }
 
 async fn warm_up(
-    runtime: Option<Runtime>,
+    sleep: &impl AsyncFn(Duration) -> Result<()>,
     streams: usize,
     mut buf: Vec<u8>,
     tag: u32,
@@ -109,15 +109,15 @@ async fn warm_up(
         let drain = pause.max(gap);
 
         if start.elapsed().saturating_add(delay) >= duration {
-            sleep(runtime, drain).await?;
+            sleep(drain).await?;
             break;
         }
 
         if !delay.is_zero() {
-            sleep(runtime, delay).await?;
+            sleep(delay).await?;
 
             if start.elapsed() >= duration {
-                sleep(runtime, drain.saturating_sub(delay)).await?;
+                sleep(drain.saturating_sub(delay)).await?;
                 break;
             }
         }
@@ -155,7 +155,7 @@ enum Event {
 
 #[derive(Debug)]
 pub struct Stream {
-    runtime: Option<Runtime>,
+    runtime: Runtime,
     flow: UdpFlow,
     index: usize,
     epoch: Instant,
@@ -166,8 +166,19 @@ pub struct Stream {
 
 impl Stream {
     pub async fn run(self, transfer: impl AsyncFn(Vec<u8>) -> Result<(usize, Vec<u8>)>) {
+        let runtime = self.runtime;
+        self.run_with_timer(transfer, async move |delay| sleep(runtime, delay).await)
+            .await;
+    }
+
+    // Local server timers can hold non-Send state. Keep them out of the Tokio load generator.
+    pub async fn run_with_timer(
+        self,
+        transfer: impl AsyncFn(Vec<u8>) -> Result<(usize, Vec<u8>)>,
+        sleep: impl AsyncFn(Duration) -> Result<()>,
+    ) {
         let result = if self.flow.is_sender {
-            self.send(&transfer).await
+            self.send(&transfer, &sleep).await
         } else {
             self.receive(&transfer).await
         };
@@ -179,6 +190,7 @@ impl Stream {
     async fn send(
         &self,
         transfer: &impl AsyncFn(Vec<u8>) -> Result<(usize, Vec<u8>)>,
+        sleep: &impl AsyncFn(Duration) -> Result<()>,
     ) -> Result<Event> {
         let flow = self.flow;
         let size = flow.payload_bytes;
@@ -187,7 +199,7 @@ impl Stream {
         self.start.recv().await?;
 
         let (warmup, mut buf) = warm_up(
-            self.runtime,
+            sleep,
             flow.streams,
             buf,
             flow.tag,
@@ -217,7 +229,7 @@ impl Stream {
             }
 
             if flow.rate_pps > 0 || flow.burst.is_some() {
-                wait_until(self.runtime, earliest).await?;
+                wait_until(sleep, earliest).await?;
             }
 
             for seq in first..first + batch {
@@ -229,7 +241,7 @@ impl Stream {
 
             if let Some(burst) = flow.burst {
                 earliest = Instant::now() + Duration::from_micros(burst.gap_us);
-            } else if self.runtime.is_some() && flow.streams > 1 && (first + 1).is_multiple_of(32) {
+            } else if flow.streams > 1 && (first + 1).is_multiple_of(32) {
                 // Readiness-based sends can complete synchronously for the entire run.
                 future::yield_now().await;
             }
@@ -285,7 +297,7 @@ impl Stream {
 }
 
 // Some local executors cannot accept a wake from another thread's timer driver.
-async fn sleep(runtime: Option<Runtime>, delay: Duration) -> Result<()> {
+async fn sleep(runtime: Runtime, delay: Duration) -> Result<()> {
     if delay.is_zero() {
         return Ok(());
     }
@@ -293,17 +305,14 @@ async fn sleep(runtime: Option<Runtime>, delay: Duration) -> Result<()> {
     let deadline = Instant::now() + delay;
 
     match runtime {
-        None => thread::sleep(delay),
-        Some(Runtime::Arctic) => arctic_rt::time::Timer::until(deadline)?.await?,
-        Some(Runtime::Tokio | Runtime::TokioUring) => {
-            tokio::time::sleep_until(deadline.into()).await
-        }
-        Some(Runtime::Monoio) => monoio::time::sleep_until(deadline.into()).await,
-        Some(Runtime::Glommio) => {
+        Runtime::Arctic => arctic_rt::time::Timer::until(deadline)?.await?,
+        Runtime::Tokio | Runtime::TokioUring => tokio::time::sleep_until(deadline.into()).await,
+        Runtime::Monoio => monoio::time::sleep_until(deadline.into()).await,
+        Runtime::Glommio => {
             glommio::timer::Timer::new(delay).await;
         }
-        Some(Runtime::Compio) => compio::time::sleep_until(deadline).await,
-        Some(Runtime::Smol) => {
+        Runtime::Compio => compio::time::sleep_until(deadline).await,
+        Runtime::Smol => {
             smol::Timer::at(deadline).await;
         }
     }
@@ -311,7 +320,7 @@ async fn sleep(runtime: Option<Runtime>, delay: Duration) -> Result<()> {
     Ok(())
 }
 
-async fn wait_until(runtime: Option<Runtime>, deadline: Instant) -> Result<()> {
+async fn wait_until(sleep: &impl AsyncFn(Duration) -> Result<()>, deadline: Instant) -> Result<()> {
     let remaining = deadline.saturating_duration_since(Instant::now());
 
     if remaining.is_zero() {
@@ -319,14 +328,10 @@ async fn wait_until(runtime: Option<Runtime>, deadline: Instant) -> Result<()> {
     }
 
     // Leave the final fraction of a timer tick to the scheduler, not a blocking spin.
-    let margin = if runtime.is_some() {
-        Duration::from_millis(1)
-    } else {
-        Duration::from_micros(50)
-    };
+    let margin = Duration::from_millis(1);
 
     if remaining > margin {
-        sleep(runtime, remaining - margin).await?;
+        sleep(remaining - margin).await?;
     }
 
     while Instant::now() < deadline {
@@ -374,7 +379,7 @@ fn snapshot(flow: UdpFlow, counters: &[Arc<Counters>]) -> Value {
 
 pub async fn run(
     flow: UdpFlow,
-    runtime: Option<Runtime>,
+    runtime: Runtime,
     spawn: impl AsyncFn(UdpFlow, Stream) -> Result<()>,
 ) -> Result<()> {
     flow.validate()?;
@@ -486,7 +491,7 @@ mod tests {
     use anyhow::Result;
     use test_case::test_case;
 
-    use crate::{Burst, UdpFlow};
+    use crate::{Burst, Runtime, UdpFlow};
 
     use super::{BurstCounts, SequenceSet, stream_packets, warm_up};
 
@@ -517,7 +522,7 @@ mod tests {
         let transfer = async |_: Vec<u8>| Err(anyhow::anyhow!("unexpected warmup send"));
 
         let result = smol::block_on(warm_up(
-            None,
+            &async |delay| super::sleep(Runtime::Smol, delay).await,
             1,
             vec![0; 8],
             1,
@@ -545,7 +550,17 @@ mod tests {
         };
 
         let start = Instant::now();
-        let future = warm_up(None, 1, vec![0; 8], 42, duration, Some(burst), &transfer);
+
+        let future = warm_up(
+            &async |delay| super::sleep(Runtime::Smol, delay).await,
+            1,
+            vec![0; 8],
+            42,
+            duration,
+            Some(burst),
+            &transfer,
+        );
+
         let (sent, _) = smol::block_on(future)?;
         assert!((1..=2).contains(&sent));
         assert!(start.elapsed() >= Duration::from_micros(burst.gap_us));

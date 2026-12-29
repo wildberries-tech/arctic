@@ -952,6 +952,7 @@ fn render(
 
     let context = json!({
         "scaling": scaling,
+        "loadgen_threads": config.loadgen_threads(),
         "warmup_ms": config.warmup_ms(),
         "feature": is_feature, "repetitions": config.repetitions(), "repeated": config.repetitions() > 1,
         "environment": environment.html(is_feature, has_tcp, has_udp), "sections": sections, "css": include_str!("style.css"),

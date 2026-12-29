@@ -28,7 +28,17 @@ measurements and writes the HTML report before returning a nonzero exit status.
 [measurement]
 repetitions = 5
 warmup_ms = 3000
+loadgen_threads = 4
 ```
+
+`loadgen_threads` sets the worker count of the multi-thread Tokio runtime on the load generator
+(default 4, range 1–256). This pool is independent of the number of connections and streams.
+It also serves the receiving side of UDP send and TCP send/send_zc. The measured server still
+uses a single-threaded executor. The proxy upstream remains a separate blocking reference peer.
+The pool starts before warm-up and measurement. A separate control thread can stop traffic on
+SSH disconnect. Keep the worker count fixed across comparisons, and check that the generator
+can sustain the target traffic. Results from the old thread-per-connection generator are not
+directly comparable.
 
 Set `repetitions` to 1–100 for both report types. Omitting it keeps a single run. For each
 scenario, payload and profile the runner executes every runtime or operation once per round.
@@ -293,15 +303,15 @@ runtime with a local task set. Smol uses a local executor. Neither uses io_uring
 from `github.com/glommio/glommio` at tag `0.12.0`.
 
 All servers reuse a 16 KiB buffer per connection and enable TCP_NODELAY. The same load generator
-uses one thread per connection with one outstanding request at a time. It verifies each response.
-Connection and thread setup are outside the timed interval. Throughput includes verification and
+uses one Tokio task per connection with one outstanding request at a time. It verifies each response.
+Connection and task setup are outside the timed interval. Throughput includes verification and
 counts payload in one direction. RTT measures the time from the start of the write
 to the complete read, before verification, using the generator's clock.
 
 ## TCP streaming comparison
 
 `[scenarios.tcp_streaming]` uses the same two machines, server and settings as TCP echo. The
-load generator starts a writer and a reader per connection before timing begins. The writer sends
+load generator drives a reader and writer concurrently in each connection task. The writer sends
 `requests_per_connection` consecutive blocks of `payload_bytes` bytes without waiting for replies.
 Only TCP backpressure limits outstanding data. The reader concurrently verifies the echoed blocks
 in order. After the last write, the generator closes the write half and drains the echo to EOF.
@@ -340,7 +350,7 @@ transfers 16 MiB per active stream. Socket I/O at the endpoints has a 10-second 
 
 Request/response profiles report end-to-end RTT and throughput. Streaming profiles report upload,
 download, combined MiB/s and elapsed time instead of RTT. The receiver verifies chunk contents
-and order. Timing includes the start signal, duplex sender thread creation, data verification and
+and order. Timing includes the start signal, upstream duplex sender thread creation, data verification and
 the final acknowledgement from the upstream after it receives EOF. Control bytes are excluded
 from the byte counts. An inactive direction contributes zero bytes.
 
@@ -352,8 +362,8 @@ sequentially. A cycle opens a fresh TCP connection, sends and verifies one echo,
 half, waits for EOF and drops the socket. `payload_bytes` defaults to 64. Set it to 0 to skip the
 exchange and measure connection setup and teardown alone. The upstream is not used.
 
-The timer starts after all client threads have allocated their buffers. Connections/s counts
-completed cycles per wall-clock second. Mean connect time covers `connect_timeout` only. Mean and
+The timer starts after all client tasks have allocated their buffers. Connections/s counts
+completed cycles per wall-clock second. Mean connect time covers the asynchronous connect only. Mean and
 maximum cycle times include connection setup, socket configuration, optional echo verification and
 close. The runner checks the completed count against the server's accepted count.
 
@@ -385,7 +395,7 @@ for churn and half-close within the load generator's ephemeral port budget.
 
 ## TCP idle
 
-`[scenarios.tcp_idle]` uses the load generator and echo server. A single client thread opens
+`[scenarios.tcp_idle]` uses the load generator and echo server. A single client future opens
 `connections` sockets and verifies an 8-byte echo on each. Once all sockets are ready, the
 orchestrator starts server sampling and waits `idle_ms` without sending application traffic.
 The actual interval (`idle_s` in JSON) includes SSH control latency. After sampling stops,
@@ -421,7 +431,7 @@ buffer. The example compares 64, 512 and 1200 byte datagrams across all seven ru
 `payload_bytes` accepts one size or a list from 8 to 65507 bytes. Keep the IP and UDP headers
 in mind when choosing sizes for the path MTU.
 
-Each of `clients` threads uses its own connected UDP socket and sends `requests_per_client`
+Each of `clients` Tokio tasks uses its own connected UDP socket and sends `requests_per_client`
 datagrams, one at a time. The first eight bytes identify the client and request. The client checks
 the entire reply and never retries. A missing echo or a round trip exceeding `timeout_ms` counts
 as loss. Old sequence numbers are ignored without extending the deadline. Invalid replies, socket
@@ -448,8 +458,8 @@ rates_pps = [10000, 100000, 500000, 1000000, 0]
 - `streams` selects 1–1024 independent connected socket pairs (default 1). Open consecutive
   UDP ports on both hosts starting at `port`. For example, 64 streams starting at 9005 use
   9005–9068 inclusive. Scenarios run sequentially and may reuse port ranges. The server runs
-  one task per socket on the same single-threaded executor. The load generator uses one blocking
-  thread per socket. All sockets are bound before the sender starts warming up.
+  one task per socket on the same single-threaded executor. The load generator runs one Tokio
+  task per socket on its multi-threaded pool. All sockets are bound before the sender starts warming up.
 - `rates_pps` sets the **aggregate** target in packets/s, not a rate per stream. Zero (default)
   means unlimited. Both settings accept a scalar or a list with no duplicates. The maximum
   target is 1,000,000,000 packets/s. Each stream takes alternating slots on the same monotonic

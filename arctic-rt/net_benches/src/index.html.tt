@@ -12,7 +12,7 @@
     <h1>Arctic · io_uring features</h1>
     <p>Arctic only. Each percentage shows the change relative to the named baseline.</p>
     {{ else }}<h1>Network · runtime comparison</h1>{{ endif }}
-    <p>Matched profile · single-threaded executors · suite start {environment.timestamp} ms since Unix epoch</p>
+    <p>Matched single-threaded servers · Tokio load generator ({loadgen_threads} worker threads) · suite start {environment.timestamp} ms since Unix epoch</p>
     <p>↑ Higher is better · ↓ Lower is better · Each value axis starts at zero and scales independently.</p>
     {{ if scaling }}<p><a href="#udp-scaling">UDP scaling charts</a></p>{{ endif }}
     <p>{repetitions} run(s) per variant · Warm-up per run: {warmup_ms} ms (excluded from measurements) · <a href="{{ if feature }}io-uring{{ else }}index{{ endif }}.stats.json">Aggregate JSON</a></p>

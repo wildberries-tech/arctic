@@ -86,6 +86,7 @@ esac
     let mut config: toml::Table = toml::from_str(include_str!("../example.toml"))?;
     config["measurement"]["repetitions"] = 2.into();
     config["measurement"]["warmup_ms"] = 5.into();
+    config["measurement"]["loadgen_threads"] = 2.into();
     config["machines"]["server"]["ip"] = "127.0.0.1".into();
     config["machines"]["loadgen"]["ip"] = "127.0.0.3".into();
     config["machines"]["upstream"]["ip"] = "127.0.0.2".into();
@@ -261,9 +262,11 @@ esac
     assert_eq!(stats[0]["successful"], 2);
     assert_eq!(stats[0]["warmup_ms"], 5);
     assert!(html.contains("Warm-up per run: 5 ms"));
+    assert!(html.contains("Tokio load generator (2 worker threads)"));
     let second: Value = serde_json::from_slice(&fs::read(reports.join("001-r02.json"))?)?;
     assert_eq!(second["repetition"], 2);
     assert_eq!(second["warmup_ms"], 5);
+    assert_eq!(second["reports"][0]["metrics"]["loadgen_threads"], 2);
     let blocks = second["reports"][0]["metrics"]["warmup_blocks"].as_u64();
     assert!(blocks.is_some_and(|n| n > 0));
     assert_eq!(second["execution_order"], 14);
@@ -558,7 +561,17 @@ esac
             assert_eq!(roles[1]["role"], destination);
             assert_eq!(roles[0]["metrics"]["sent"], 32);
             assert_eq!(report["run"]["streams"], 3);
+            let machines = &report["context"]["machines"];
+            assert_eq!(machines["loadgen"]["parameters"]["loadgen_threads"], 2);
+
+            assert!(
+                machines["server"]["parameters"]
+                    .get("loadgen_threads")
+                    .is_none()
+            );
+
             assert_eq!(report["run"]["rate_pps"], 1000);
+
             let duration = roles[0]["metrics"]["send_s"]
                 .as_f64()
                 .context("missing UDP duration")?;
