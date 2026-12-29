@@ -78,6 +78,7 @@ pub struct Traffic {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Upstream {
+    pub upstream_threads: usize,
     pub address: SocketAddr,
     pub traffic: Traffic,
 }
@@ -334,11 +335,8 @@ pub struct BufferServer {
 
 pub const DEFAULT_LOADGEN_THREADS: usize = 4;
 
-pub fn validate_loadgen_threads(threads: usize) -> Result<()> {
-    anyhow::ensure!(
-        (1..=256).contains(&threads),
-        "measurement.loadgen_threads must be in 1..=256"
-    );
+pub fn validate_worker_threads(threads: usize, setting: &str) -> Result<()> {
+    anyhow::ensure!((1..=256).contains(&threads), "{setting} must be in 1..=256");
 
     Ok(())
 }

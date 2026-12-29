@@ -34,7 +34,8 @@ loadgen_threads = 4
 `loadgen_threads` sets the worker count of the multi-thread Tokio runtime on the load generator
 (default 4, range 1–256). This pool is independent of the number of connections and streams.
 It also serves the receiving side of UDP send and TCP send/send_zc. The measured server still
-uses a single-threaded executor. The proxy upstream remains a separate blocking reference peer.
+uses a single-threaded executor. The proxy upstream uses its own multi-thread Tokio pool.
+It inherits `loadgen_threads` unless `upstream_threads` is set in `[scenarios.tcp_proxy]` (1–256).
 The pool starts before warm-up and measurement. A separate control thread can stop traffic on
 SSH disconnect. Keep the worker count fixed across comparisons, and check that the generator
 can sustain the target traffic. Results from the old thread-per-connection generator are not
@@ -350,7 +351,8 @@ transfers 16 MiB per active stream. Socket I/O at the endpoints has a 10-second 
 
 Request/response profiles report end-to-end RTT and throughput. Streaming profiles report upload,
 download, combined MiB/s and elapsed time instead of RTT. The receiver verifies chunk contents
-and order. Timing includes the start signal, upstream duplex sender thread creation, data verification and
+and order. Each upstream connection runs as one Tokio task with concurrent reads and writes
+in full duplex. Timing includes the start signal, data verification and
 the final acknowledgement from the upstream after it receives EOF. Control bytes are excluded
 from the byte counts. An inactive direction contributes zero bytes.
 

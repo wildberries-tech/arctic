@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use net_benches::{
     BufferMode, DEFAULT_LOADGEN_THREADS, HalfClose, ProxyProfile, Runtime, SendMode,
-    validate_loadgen_threads,
+    validate_worker_threads,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -406,7 +406,7 @@ impl Config {
             "measurement.warmup_ms must be in 0..=60000"
         );
 
-        validate_loadgen_threads(self.loadgen_threads())?;
+        validate_worker_threads(self.loadgen_threads(), "measurement.loadgen_threads")?;
         ensure!(!self.runs.is_empty(), "no enabled scenarios");
         self.machines.loadgen.validate(Role::Loadgen)?;
         self.machines.server.validate(Role::Server)?;
@@ -503,6 +503,22 @@ mod tests {
         input["measurement"]["loadgen_threads"] = threads.into();
         let config: Config = input.try_into().expect("valid config syntax");
         assert_eq!(config.plans().is_ok(), is_valid);
+    }
+
+    #[test]
+    fn upstream_inherits_loadgen_pool_size() {
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        input["measurement"]["loadgen_threads"] = 3.into();
+        let config: Config = input.try_into().expect("valid config syntax");
+        let plans = config.plans().expect("valid plans");
+
+        let upstream = plans
+            .iter()
+            .flat_map(|plan| &plan.services)
+            .find(|worker| worker.role == Role::Upstream)
+            .expect("proxy upstream");
+
+        assert_eq!(upstream.params["upstream_threads"], 3);
     }
 
     #[test_case(0, true)]

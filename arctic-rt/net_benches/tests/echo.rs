@@ -111,6 +111,12 @@ esac
     half_close["cycles_per_client"] = 3.into();
     config["scenarios"]["tcp_proxy"]["half_close_cycles_per_client"] = 3.into();
     config["scenarios"]["tcp_proxy"]["connections"] = 2.into();
+
+    config["scenarios"]["tcp_proxy"]
+        .as_table_mut()
+        .context("missing proxy settings")?
+        .insert("upstream_threads".into(), 1.into());
+
     config["scenarios"]["tcp_proxy"]["upstream_port"] = i64::from(backend).into();
 
     let idle = &mut config["scenarios"]["tcp_idle"];
@@ -315,6 +321,7 @@ esac
     assert!(html.contains("P99 wake RTT"));
     assert_eq!(details.matches("TCP half-close").count(), 3);
     assert!(html.contains("TCP proxy / half_close"));
+    assert!(html.contains("Tokio upstream (worker threads: 1)"));
     assert!(html.contains("Mean TTFB"));
     assert!(html.contains("TCP connection churn"));
     assert!(html.contains("Connections/s"));
@@ -399,6 +406,8 @@ esac
         let upstream = &report["context"]["machines"]["upstream"];
         assert_eq!(upstream["network"]["Interface"], "lo");
         assert_eq!(upstream["worker"], "tcp-upstream");
+        assert_eq!(upstream["parameters"]["upstream_threads"], 1);
+        assert_eq!(rows[2]["metrics"]["upstream_threads"], 1);
         assert_eq!(report["proxy_profile"], profile);
         assert_eq!(report["driver_parameters"]["payload_bytes"], size);
         assert_eq!(rows[1]["metrics"]["accepted"], 2);

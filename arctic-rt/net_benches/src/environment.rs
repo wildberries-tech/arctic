@@ -293,8 +293,6 @@ pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
         return settings;
     }
 
-    let timeouts = format!("SO_RCVTIMEO and SO_SNDTIMEO {SOCKET_TIMEOUT_SECS} s");
-
     let mut client =
         format!("TCP_NODELAY=1, Tokio connect and I/O timeouts {SOCKET_TIMEOUT_SECS} s");
 
@@ -304,8 +302,17 @@ pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
         client.push_str(", shutdown(SHUT_WR) before reading response");
     }
 
-    if plan.profile.is_some() {
-        settings.insert("upstream".into(), format!("TCP_NODELAY=1, {timeouts}"));
+    if let Some(upstream) = plan
+        .services
+        .iter()
+        .find(|worker| worker.role == Role::Upstream)
+    {
+        let threads = &upstream.params["upstream_threads"];
+
+        settings.insert(
+            "upstream".into(),
+            format!("Tokio upstream (worker threads: {threads}), TCP_NODELAY=1, Tokio I/O timeouts {SOCKET_TIMEOUT_SECS} s"),
+        );
     }
 
     settings.insert("loadgen".into(), client);

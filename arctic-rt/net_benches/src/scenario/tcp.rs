@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use net_benches::{
     ChurnLoad, EchoLoad, HalfClose, IdleLoad, ProxyProfile, Runtime, TcpServer, Traffic, Upstream,
+    validate_worker_threads,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -43,6 +44,7 @@ pub struct TcpProxy {
     pub(super) enabled: bool,
     port: u16,
     upstream_port: u16,
+    upstream_threads: Option<usize>,
     #[serde(deserialize_with = "sizes")]
     pub(super) connections: Vec<usize>,
     requests_per_connection: u32,
@@ -314,6 +316,8 @@ impl Config {
                     .context("tcp_proxy requires [machines.upstream]")?;
 
                 machine.validate(Role::Upstream)?;
+                let upstream_threads = proxy.upstream_threads.unwrap_or(self.loadgen_threads());
+                validate_worker_threads(upstream_threads, "scenarios.tcp_proxy.upstream_threads")?;
                 let endpoint = machine.endpoint(proxy.upstream_port, Role::Upstream)?;
 
                 ensure!(
@@ -351,6 +355,7 @@ impl Config {
                     };
 
                     let params = Upstream {
+                        upstream_threads,
                         address: endpoint,
                         traffic,
                     };

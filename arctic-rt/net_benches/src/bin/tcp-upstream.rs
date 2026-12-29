@@ -1,24 +1,31 @@
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::Builder;
 
 use anyhow::{Result, ensure};
-use net_benches::traffic::{PendingRequest, configure};
+use net_benches::loadgen::{timed, worker_runtime};
+use net_benches::traffic::PendingRequest;
 use net_benches::{HalfClose, ProxyProfile, Traffic, Upstream, parameters, sockets};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 
 fn main() -> Result<()> {
-    let Upstream { address, traffic } = parameters()?;
-    let listener = TcpListener::bind(address)?;
+    let Upstream {
+        address,
+        traffic,
+        upstream_threads,
+    } = parameters()?;
+
+    let runtime = worker_runtime(upstream_threads, "scenarios.tcp_proxy.upstream_threads")?;
+    let listener = runtime.block_on(TcpListener::bind(address))?;
     let socket = sockets::bound(libc::IPPROTO_TCP);
 
-    Builder::new().spawn(move || {
-        for incoming in listener.incoming() {
-            let stream = match incoming {
-                Ok(stream) => stream,
+    runtime.spawn(async move {
+        loop {
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
                 Err(error) => {
                     eprintln!("upstream accept failed: {error}");
                     break;
@@ -27,37 +34,39 @@ fn main() -> Result<()> {
 
             ACCEPTED.fetch_add(1, Ordering::Relaxed);
 
-            let task = Builder::new().spawn(move || {
-                if let Err(error) = handle(stream, traffic) {
+            tokio::spawn(async move {
+                if let Err(error) = handle(stream, traffic).await {
                     eprintln!("upstream connection failed: {error:#}");
                 }
             });
-
-            if let Err(error) = task {
-                eprintln!("upstream worker failed: {error}");
-            }
         }
-    })?;
+    });
 
     writeln!(io::stdout(), "READY")?;
     io::stdout().flush()?;
 
     let _ = io::stdin().read(&mut [0])?;
-    let report = json!({"accepted": ACCEPTED.load(Ordering::Relaxed), "socket": socket});
+
+    let report = json!({
+        "accepted": ACCEPTED.load(Ordering::Relaxed),
+        "upstream_threads": runtime.metrics().num_workers(),
+        "socket": socket,
+    });
+
     writeln!(io::stdout(), "{report}")?;
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, traffic: Traffic) -> Result<()> {
-    configure(&stream)?;
+async fn handle(mut stream: TcpStream, traffic: Traffic) -> Result<()> {
+    stream.set_nodelay(true)?;
 
     if traffic.profile == ProxyProfile::HalfClose {
         let spec = HalfClose::PROXY;
         let mut request = PendingRequest::new(spec);
-        let mut buffer = [0; 16 * 1024];
+        let mut buffer = vec![0; 16 * 1024];
 
         loop {
-            let n = stream.read(&mut buffer)?;
+            let n = timed(stream.read(&mut buffer)).await?;
 
             if n == 0 {
                 break;
@@ -71,30 +80,34 @@ fn handle(mut stream: TcpStream, traffic: Traffic) -> Result<()> {
 
         while remaining > 0 {
             let n = remaining.min(buffer.len());
-            stream.write_all(&buffer[..n])?;
+            timed(stream.write_all(&buffer[..n])).await?;
             remaining -= n;
         }
 
-        stream.shutdown(Shutdown::Write)?;
+        timed(stream.shutdown()).await?;
         return Ok(());
     }
 
-    stream.write_all(b"R")?;
-    traffic.warmup_upstream(&stream)?;
+    timed(stream.write_all(b"R")).await?;
+    traffic.warmup_upstream(&mut stream).await?;
 
     if traffic.profile.is_streaming() {
-        return traffic.upstream(&stream);
+        return traffic.upstream(&mut stream).await;
     }
 
     let mut frame = vec![0; traffic.profile.payload_bytes()];
 
     for _ in 0..traffic.chunks {
-        stream.read_exact(&mut frame)?;
-        stream.write_all(&frame)?;
+        timed(stream.read_exact(&mut frame)).await?;
+        timed(stream.write_all(&frame)).await?;
     }
 
     // Let the client initiate close so TIME_WAIT stays off the proxy's listening port.
-    ensure!(stream.read(&mut [0])? == 0, "trailing request data");
+    ensure!(
+        timed(stream.read(&mut [0])).await? == 0,
+        "trailing request data"
+    );
+
     Ok(())
 }
 
@@ -102,14 +115,13 @@ fn handle(mut stream: TcpStream, traffic: Traffic) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
 
     use anyhow::Result;
     use net_benches::loadgen::{connect, timed};
     use net_benches::{ProxyProfile, Traffic};
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::task::spawn_blocking;
+    use tokio::net::TcpListener;
 
     use super::handle;
 
@@ -129,13 +141,11 @@ mod tests {
             chunks: 2,
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
         let mut client = connect(listener.local_addr()?).await?;
 
-        let worker = spawn_blocking(move || {
-            let (server, _) = listener.accept()?;
-            handle(server, traffic)
-        });
+        let (server, _) = listener.accept().await?;
+        let worker = tokio::spawn(handle(server, traffic));
 
         let mut ready = [0];
         timed(client.read_exact(&mut ready)).await?;

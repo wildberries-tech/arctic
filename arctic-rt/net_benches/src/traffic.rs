@@ -1,11 +1,10 @@
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
-use std::thread::{self, Builder};
+use std::io;
+use std::net::TcpStream as BlockingTcpStream;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream as AsyncTcpStream;
+use tokio::net::TcpStream;
 use tokio::time::sleep;
 
 use crate::loadgen::timed;
@@ -18,7 +17,7 @@ pub const TCP_WARMUP: u8 = 0xff;
 pub const TCP_WARMUP_END: u8 = 0xfe;
 pub const UDP_WARMUP: u8 = 0x80;
 
-pub fn configure(stream: &TcpStream) -> Result<()> {
+pub fn configure(stream: &BlockingTcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -60,6 +59,12 @@ impl PendingRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Peer {
+    Client,
+    Upstream,
+}
+
 impl Traffic {
     pub fn has_upload(self) -> bool {
         self.profile != ProxyProfile::SlowClient
@@ -69,60 +74,18 @@ impl Traffic {
         self.profile != ProxyProfile::SlowUpstream
     }
 
-    fn send(self, mut stream: &TcpStream, tag: u8) -> Result<()> {
-        let mut data = vec![tag; self.profile.payload_bytes()];
+    async fn exchange(self, stream: &mut TcpStream, peer: Peer, is_warmup: bool) -> Result<()> {
+        let (has_send, has_receive, tag) = match peer {
+            Peer::Client => (self.has_upload(), self.has_download(), 0x55_u8),
+            Peer::Upstream => (self.has_download(), self.has_upload(), 0xaa_u8),
+        };
 
-        for seq in 0..self.chunks {
-            data[..4].copy_from_slice(&seq.to_be_bytes());
-            stream.write_all(&data)?;
-        }
-
-        Ok(())
-    }
-
-    fn receive(self, mut stream: &TcpStream, tag: u8) -> Result<()> {
-        let mut expected = vec![tag; self.profile.payload_bytes()];
-        let mut data = vec![0; expected.len()];
-
-        for seq in 0..self.chunks {
-            if self.profile != ProxyProfile::FullDuplex {
-                thread::sleep(Duration::from_micros(self.slow_read_us));
-            }
-
-            expected[..4].copy_from_slice(&seq.to_be_bytes());
-            stream.read_exact(&mut data)?;
-            ensure!(data == expected, "invalid stream chunk {seq}");
-        }
-
-        Ok(())
-    }
-
-    fn exchange(self, stream: &TcpStream) -> Result<()> {
-        if !self.has_upload() {
-            return self.send(stream, 0xaa);
-        }
-
-        if !self.has_download() {
-            return self.receive(stream, 0x55);
-        }
-
-        thread::scope(|scope| {
-            let sender = Builder::new().spawn_scoped(scope, || self.send(stream, 0xaa))?;
-            self.receive(stream, 0x55)?;
-
-            sender
-                .join()
-                .map_err(|_| anyhow!("stream sender panicked"))?
-        })
-    }
-
-    async fn exchange_client(self, stream: &mut AsyncTcpStream, is_warmup: bool) -> Result<()> {
         let (mut reader, mut writer) = stream.split();
         let size = self.profile.payload_bytes();
 
         let send = async {
-            if self.has_upload() {
-                let mut data = vec![0x55; size];
+            if has_send {
+                let mut data = vec![tag; size];
 
                 for seq in 0..self.chunks {
                     data[..4].copy_from_slice(&seq.to_be_bytes());
@@ -130,7 +93,7 @@ impl Traffic {
                 }
             }
 
-            if !is_warmup {
+            if !is_warmup && peer == Peer::Client {
                 timed(writer.shutdown()).await?;
             }
 
@@ -138,12 +101,12 @@ impl Traffic {
         };
 
         let receive = async {
-            if self.has_download() {
-                let mut expected = vec![0xaa; size];
+            if has_receive {
+                let mut expected = vec![!tag; size];
                 let mut data = vec![0; size];
 
                 for seq in 0..self.chunks {
-                    if self.profile == ProxyProfile::SlowClient {
+                    if self.profile != ProxyProfile::FullDuplex {
                         sleep(Duration::from_micros(self.slow_read_us)).await;
                     }
 
@@ -161,7 +124,7 @@ impl Traffic {
     }
 
     // Count one block per sequence number, even when both peers send it.
-    pub async fn warmup_client(self, stream: &mut AsyncTcpStream) -> Result<u64> {
+    pub async fn warmup_client(self, stream: &mut TcpStream) -> Result<u64> {
         if self.warmup_ms == 0 || self.profile == ProxyProfile::HalfClose {
             return Ok(0);
         }
@@ -190,7 +153,7 @@ impl Traffic {
                     ..self
                 };
 
-                traffic.exchange_client(stream, true).await?;
+                traffic.exchange(stream, Peer::Client, true).await?;
                 timed(stream.read_exact(&mut ack)).await?;
                 ensure!(ack == [batch], "invalid warmup batch acknowledgement");
             } else {
@@ -217,7 +180,7 @@ impl Traffic {
         Ok(blocks)
     }
 
-    pub fn warmup_upstream(self, mut stream: &TcpStream) -> Result<()> {
+    pub async fn warmup_upstream(self, stream: &mut TcpStream) -> Result<()> {
         if self.warmup_ms == 0 || self.profile == ProxyProfile::HalfClose {
             return Ok(());
         }
@@ -226,11 +189,11 @@ impl Traffic {
         let mut count = [0];
 
         loop {
-            stream.read_exact(&mut count)?;
+            timed(stream.read_exact(&mut count)).await?;
             let [batch] = count;
 
             if batch == 0 {
-                stream.write_all(&count)?;
+                timed(stream.write_all(&count)).await?;
                 return Ok(());
             }
 
@@ -240,12 +203,12 @@ impl Traffic {
                     ..self
                 };
 
-                traffic.exchange(stream)?;
-                stream.write_all(&count)?;
+                traffic.exchange(stream, Peer::Upstream, true).await?;
+                timed(stream.write_all(&count)).await?;
             } else {
                 ensure!(batch == 1, "invalid warmup echo count");
-                stream.read_exact(&mut frame)?;
-                stream.write_all(&frame)?;
+                timed(stream.read_exact(&mut frame)).await?;
+                timed(stream.write_all(&frame)).await?;
             }
         }
     }
@@ -258,9 +221,9 @@ impl Traffic {
         }
     }
 
-    pub async fn client(self, stream: &mut AsyncTcpStream) -> Result<()> {
+    pub async fn client(self, stream: &mut TcpStream) -> Result<()> {
         timed(stream.write_all(b"S")).await?;
-        self.exchange_client(stream, false).await?;
+        self.exchange(stream, Peer::Client, false).await?;
 
         // The acknowledgement proves the upstream consumed the upload, not just the proxy.
         let mut ack = [0];
@@ -273,14 +236,19 @@ impl Traffic {
         Ok(())
     }
 
-    pub fn upstream(self, mut stream: &TcpStream) -> Result<()> {
+    pub async fn upstream(self, stream: &mut TcpStream) -> Result<()> {
         let mut command = [0];
-        stream.read_exact(&mut command)?;
+        timed(stream.read_exact(&mut command)).await?;
         ensure!(command == *b"S", "invalid stream command");
-        self.exchange(stream)?;
-        ensure!(stream.read(&mut command)? == 0, "trailing client data");
-        stream.write_all(b"K")?;
-        stream.shutdown(Shutdown::Write)?;
+        self.exchange(stream, Peer::Upstream, false).await?;
+
+        ensure!(
+            timed(stream.read(&mut command)).await? == 0,
+            "trailing client data"
+        );
+
+        timed(stream.write_all(b"K")).await?;
+        timed(stream.shutdown()).await?;
         Ok(())
     }
 }

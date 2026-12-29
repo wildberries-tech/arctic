@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::traffic::TIMEOUT;
-use crate::{DEFAULT_LOADGEN_THREADS, parameters, validate_loadgen_threads};
+use crate::{DEFAULT_LOADGEN_THREADS, parameters, validate_worker_threads};
 
 #[derive(Debug, Deserialize)]
 struct Parameters<T> {
@@ -32,15 +32,18 @@ pub fn runtime<T: DeserializeOwned>() -> Result<(Runtime, T)> {
     } = parameters()?;
 
     let threads = loadgen_threads.unwrap_or(DEFAULT_LOADGEN_THREADS);
-    validate_loadgen_threads(threads)?;
+    let runtime = worker_runtime(threads, "measurement.loadgen_threads")?;
+    Ok((runtime, load))
+}
 
-    let runtime = Builder::new_multi_thread()
+pub fn worker_runtime(threads: usize, setting: &str) -> Result<Runtime> {
+    validate_worker_threads(threads, setting)?;
+
+    Ok(Builder::new_multi_thread()
         .worker_threads(threads)
         .enable_io()
         .enable_time()
-        .build()?;
-
-    Ok((runtime, load))
+        .build()?)
 }
 
 pub fn run_controlled<T: DeserializeOwned>(
@@ -66,7 +69,7 @@ pub fn run_loadgen<T: DeserializeOwned>(run: impl AsyncFnOnce(T) -> Result<Value
 pub async fn timed<T>(operation: impl Future<Output = io::Result<T>>) -> Result<T> {
     Ok(timeout(TIMEOUT, operation)
         .await
-        .context("loadgen I/O timed out")??)
+        .context("Tokio I/O timed out")??)
 }
 
 pub async fn connect(address: SocketAddr) -> Result<TcpStream> {
