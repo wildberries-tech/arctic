@@ -1,6 +1,10 @@
 <section class="scores" id="summary">
   <h2>Scenario scores</h2>
+  {{ if ratios }}
+  <p><strong>100</strong> matches the best observed value on every scored metric. Colors use a fixed 0–100 scale. Small gaps may be measurement noise. A dash means missing, failed, incomplete or no comparison.</p>
+  {{ else }}
   <p>Relative to each row · <strong>0 worst</strong> → <strong>100 best</strong> · 50 for an all-way tie. A dash means missing, failed, incomplete or no comparison.</p>
+  {{ endif }}
   <div class="matrix"><table>
     <thead><tr><th scope="col">Scenario</th>{{ for runtime in runtimes }}<th scope="col">{runtime}</th>{{ endfor }}</tr></thead>
     <tbody>
@@ -15,6 +19,10 @@
   </table></div>
   <details><summary>How scores are calculated</summary>
     <p>{metrics}</p>
+    {{ if ratios }}
+    <p>Each row compares successful runs. Divide each rate by the best rate and the lowest cost by each cost. Skip metrics whose best value is zero. The score is 100 times the equally weighted geometric mean of these ratios, without stretching the row. Different runtimes may lead different metrics, so no runtime is guaranteed a perfect score.</p>
+    {{ else }}
     <p>Each metric at each parameter value is scaled linearly from worst to best, then summed with equal weights. Constant metrics are ignored. The sum is rescaled to 0–100 within the row. Scores are not speedup percentages and cannot be compared across rows.</p>
+    {{ endif }}
   </details>
 </section>

@@ -302,6 +302,66 @@ impl Metrics {
         Ok(metrics)
     }
 
+    // Score each rate once, regardless of how many units the charts display.
+    fn score_inputs(&self) -> Vec<f64> {
+        match *self {
+            Self::Exchange {
+                requests_per_s,
+                mean_rtt_us,
+                ..
+            } => vec![requests_per_s, -mean_rtt_us],
+            Self::Stream {
+                upload_bytes_per_s,
+                download_bytes_per_s,
+                ..
+            } => {
+                vec![upload_bytes_per_s + download_bytes_per_s]
+            }
+            Self::Churn {
+                connections_per_s,
+                mean_connect_us,
+                mean_cycle_us,
+                ..
+            } => {
+                vec![connections_per_s, -mean_connect_us, -mean_cycle_us]
+            }
+            Self::HalfClose {
+                connections_per_s,
+                mean_ttfb_us,
+                mean_cycle_us,
+                ..
+            } => {
+                vec![connections_per_s, -mean_ttfb_us, -mean_cycle_us]
+            }
+            Self::Idle { .. } => self.values().map(|cost| -cost).to_vec(),
+            Self::UdpEcho {
+                replies_per_s,
+                mean_rtt_us,
+                loss_percent,
+                ..
+            } => {
+                vec![replies_per_s, -mean_rtt_us, 100. - loss_percent]
+            }
+            Self::UdpFlow {
+                delivered_per_s,
+                loss_percent,
+                complete_bursts_percent,
+                ..
+            } => {
+                let mut inputs = vec![delivered_per_s, 100. - loss_percent];
+                inputs.extend(complete_bursts_percent);
+                inputs
+            }
+            Self::Send {
+                delivered_mib_per_s,
+                cpu_ms_per_gib,
+                ..
+            } => {
+                vec![delivered_mib_per_s, -cpu_ms_per_gib]
+            }
+        }
+    }
+
     fn values(&self) -> [f64; 4] {
         const MIB: f64 = 1048576.;
 
@@ -573,7 +633,11 @@ fn render(
     });
 
     let mut sections = Vec::new();
-    let mut summary = (!is_feature).then(Summary::default);
+    let mut summary = (!is_feature).then(|| {
+        let mut table = Summary::default();
+        table.use_ratios = true;
+        table
+    });
 
     let exchange_titles = [
         "Requests/s ↑",
@@ -705,18 +769,11 @@ fn render(
             let runtime = series(plan)?;
 
             if summary.is_some() {
-                let directed = raw
-                    .into_iter()
-                    .flatten()
-                    .zip(titles)
-                    .map(|(value, title)| {
-                        if title.ends_with('↑') {
-                            value
-                        } else {
-                            -value
-                        }
-                    })
-                    .collect();
+                let directed = row
+                    .result
+                    .as_ref()
+                    .map(Metrics::score_inputs)
+                    .unwrap_or_default();
 
                 metrics.insert(runtime.clone(), directed);
             }
@@ -754,7 +811,8 @@ fn render(
                 .unwrap_or_default();
 
             let title = format!("{} · {name}{suffix} · {size}", plan.run + 1);
-            summary.add(title, metrics, titles.len())
+            let width = metrics.values().map(Vec::len).max().unwrap_or_default();
+            summary.add(title, metrics, width.max(1))
         });
 
         let mut changes = Vec::new();
@@ -794,7 +852,7 @@ fn render(
     template.add_template("index", include_str!("index.html.tt"))?;
 
     let summary = summary.map(|table| {
-        table.context("All four chart metrics count. Higher is better for ↑ and lower is better for ↓. Each payload size and proxy profile is scored separately.")
+        table.context("Echo uses request or reply rate and mean RTT. Streaming uses total throughput. Connection tests use connection or reset rate, mean cycle time and mean connect time or TTFB. Idle uses all four metrics. UDP also scores delivery percentage (100 minus loss), with delivered packets/s for one-way traffic and complete burst percentage for bursts. Maximum latency and duplicate units are diagnostic only.")
     });
 
     let has_udp = plans.iter().any(|p| config.runs[p.run].is_udp());
@@ -817,13 +875,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn echo_scores_only_request_rate_and_mean_rtt() {
+        let echo = Metrics::Exchange {
+            requests_per_s: 4500.,
+            payload_bytes_per_s_each_way: 4500. * 4096.,
+            mean_rtt_us: 1600.,
+            max_rtt_us: 15000.,
+        };
+
+        assert_eq!(echo.score_inputs(), [4500., -1600.]);
+    }
+
+    #[test]
     fn udp_rates_distinguish_sent_and_delivered_packets() -> Result<()> {
         let reports = json!([
             {"metrics": {"sent": 100, "send_s": 1.}},
             {"metrics": {"received": 80, "receive_s": 2., "duplicates": 5}}
         ]);
 
-        let rates = udp_flow(&reports, 100, 1024, None)?.values();
+        let metrics = udp_flow(&reports, 100, 1024, None)?;
+        assert_eq!(metrics.score_inputs(), [40., 80.]);
+        let rates = metrics.values();
         assert_eq!(rates, [100., 40., 40. / 1024., 20.]);
         Ok(())
     }

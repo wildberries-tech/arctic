@@ -9,6 +9,7 @@ pub const CSS: &str = include_str!("summary.css");
 
 #[derive(Debug, Default)]
 pub struct Summary {
+    pub use_ratios: bool,
     runtimes: BTreeSet<String>,
     rows: Vec<(String, BTreeMap<String, f64>)>,
 }
@@ -24,7 +25,11 @@ impl Summary {
         self.runtimes.extend(values.keys().cloned());
         values.retain(|_, row| row.len() == width && row.iter().all(|x| x.is_finite()));
 
-        let scores = scores(&values);
+        let scores = if self.use_ratios {
+            relative_scores(&values)
+        } else {
+            scores(&values)
+        };
         self.rows.push((title, scores));
         format!("scenario-{}", self.rows.len())
     }
@@ -48,8 +53,55 @@ impl Summary {
             );
         }
 
-        json!({"runtimes": self.runtimes, "rows": rows, "metrics": metrics})
+        json!({"runtimes": self.runtimes, "rows": rows, "metrics": metrics, "ratios": self.use_ratios})
     }
+}
+
+// Negative values encode costs. A zero cost has no meaningful ratio to a positive cost.
+fn relative_scores(values: &BTreeMap<String, Vec<f64>>) -> BTreeMap<String, f64> {
+    let mut totals = BTreeMap::new();
+
+    if values.len() < 2 {
+        return totals;
+    }
+
+    let width = values.values().map(Vec::len).min().unwrap_or_default();
+    let mut count = 0;
+
+    for column in 0..width {
+        let best = values
+            .values()
+            .map(|row| row[column])
+            .fold(f64::NEG_INFINITY, f64::max);
+
+        if best == 0. {
+            continue;
+        }
+
+        count += 1;
+
+        for (name, row) in values {
+            let value = row[column];
+
+            let ratio = if best > 0. {
+                value / best
+            } else {
+                best / value
+            };
+
+            *totals.entry(name.clone()).or_insert(1.) *= ratio;
+        }
+    }
+
+    if count == 0 {
+        return values.keys().map(|name| (name.clone(), 100.)).collect();
+    }
+
+    for total in totals.values_mut() {
+        *total = 100. * total.powf(1. / f64::from(count));
+    }
+
+    totals
 }
 
 fn scores(values: &BTreeMap<String, Vec<f64>>) -> BTreeMap<String, f64> {
@@ -97,6 +149,50 @@ fn bounds(values: impl Iterator<Item = f64>) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ratios_preserve_small_gaps_without_stretching_the_row() {
+        let values = BTreeMap::from([
+            ("a".into(), vec![100., -97.]),
+            ("b".into(), vec![97., -100.]),
+        ]);
+
+        let result = relative_scores(&values);
+        assert_eq!(result["a"], 100.);
+        assert!((result["b"] - 97.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ratios_use_the_geometric_mean_and_skip_zero_costs() {
+        let values = BTreeMap::from([
+            ("a".into(), vec![100., -4., 0.]),
+            ("b".into(), vec![25., -1., -5.]),
+        ]);
+
+        let result = relative_scores(&values);
+        assert_eq!(result["a"], 50.);
+        assert_eq!(result["b"], 50.);
+    }
+
+    #[test]
+    fn relative_ties_match_the_best_and_failures_remain_unranked() {
+        let mut summary = Summary {
+            use_ratios: true,
+            ..Summary::default()
+        };
+
+        let values = BTreeMap::from([
+            ("a".into(), vec![1.]),
+            ("b".into(), vec![1.]),
+            ("c".into(), Vec::new()),
+        ]);
+
+        summary.add("ties".into(), values, 1);
+        let cells = &summary.context("")["rows"][0]["cells"];
+        assert_eq!(cells[0]["label"], "100.0");
+        assert_eq!(cells[1]["label"], "100.0");
+        assert!(cells[2].is_null());
+    }
 
     #[test]
     fn scores_normalize_each_metric_before_summing() {
