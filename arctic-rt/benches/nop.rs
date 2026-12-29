@@ -1,89 +1,193 @@
-use std::cell::RefCell;
-use std::hint::black_box;
-use std::num::NonZeroU32;
+//! # io_uring NOP microbenchmark
+//!
+//! ```sh
+//! cargo bench -p arctic-rt --bench nop
+//! RUNTIME_BENCH_RUNTIMES=arctic,compio cargo bench -p arctic-rt --bench nop
+//! ```
+//!
+//! `arctic`, `tokio-uring`, `compio` and `glommio` each run in a separate process.
+//!
+//! Each batch distributes 1,000,000 real `IORING_OP_NOP` completions evenly across 1, 10, 100
+//! or 1,000 local tasks. Each task awaits one completion before submitting its next NOP.
+//! No network or file I/O is involved. Monoio 0.2.4 exposes no public NOP or custom submission API.
+//!
+//! After warmup, `ns/op` and `ops/sec` use median wall time over five batches, from releasing
+//! the workers through joining them. At concurrency above one, `ns/op` measures amortized cost,
+//! not individual request latency. A separate batch measures Rust allocations and requested bytes
+//! per operation, plus peak net live-byte increase on the executor thread. Kernel memory
+//! and runtime and task setup are excluded.
+
+#[path = "support/metrics.rs"]
+mod metrics;
+#[path = "support/profile.rs"]
+mod profile;
+
+use std::process::Command;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use arctic_rt::IoUringOptions;
 use arctic_rt::op::Op;
-use arctic_rt::runtime::{Builder, Runtime};
-use criterion::async_executor::AsyncExecutor;
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use tokio::sync::Barrier;
+use compio::driver::{OpCode, OpEntry};
+use futures::channel::oneshot;
+use metrics::{Measurement, Sample};
+use profile::Profile;
+use tokio::sync::Notify;
 
-const TASK_COUNTS: &[usize] = &[1, 10, 100, 1000];
+const RUNTIMES: &str = "arctic,tokio-uring,compio,glommio";
+const TASK_COUNTS: [usize; 4] = [1, 10, 100, 1000];
 const TOTAL_NOPS: usize = 1_000_000;
-const URING_BUFFER_ENTRIES: NonZeroU32 = NonZeroU32::new(1024).expect("non-zero");
+const RUNS: usize = 5;
 
-struct RuntimeDecorator(Runtime);
+fn main() {
+    if let Ok(name) = std::env::var("ARCTIC_NOP_BENCH_CHILD") {
+        dispatch(&name);
+        return metrics::save(&name);
+    }
 
-impl RuntimeDecorator {
-    fn new() -> Self {
-        let rt = Builder::new()
-            .io_uring(IoUringOptions {
-                buffer_entries: URING_BUFFER_ENTRIES,
-                ..Default::default()
-            })
+    Profile::from_env().describe();
+
+    metrics::header();
+
+    let names = std::env::var("RUNTIME_BENCH_RUNTIMES").unwrap_or_else(|_| RUNTIMES.into());
+    let mut failed = false;
+
+    for name in names.split(',').map(str::trim) {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .env("ARCTIC_NOP_BENCH_CHILD", name)
+            .status()
+            .expect("run NOP benchmark");
+        if !status.success() {
+            eprintln!("{name} failed: {status}");
+            failed = true;
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+struct CompioNop;
+
+// SAFETY: IORING_OP_NOP has no buffer, descriptor or other borrowed state.
+unsafe impl OpCode for CompioNop {
+    type Control = ();
+
+    fn create_entry(&mut self, _: &mut ()) -> OpEntry {
+        OpEntry::Submission(io_uring::opcode::Nop::new().build())
+    }
+}
+
+fn dispatch(name: &str) {
+    let profile = Profile::from_env();
+    match name {
+        "arctic" => profile
+            .arctic()
             .build()
-            .expect("runtime");
-
-        Self(rt)
+            .expect("build Arctic")
+            .block_on(run(name, |gate, count| {
+                let handle = arctic_rt::spawn(worker(gate, count, async || {
+                    Op::nop().await.flatten().expect("Arctic NOP");
+                }))
+                .expect("Arctic spawn");
+                async move { handle.await.expect("Arctic worker") }
+            }))
+            .expect("run Arctic"),
+        "tokio-uring" => profile.tokio_uring().start(run(name, |gate, count| {
+            let handle = tokio_uring::spawn(worker(gate, count, async || {
+                tokio_uring::no_op().await.expect("Tokio-uring NOP");
+            }));
+            async move { handle.await.expect("Tokio-uring worker") }
+        })),
+        "compio" => {
+            let rt = profile.compio();
+            rt.block_on(run(name, |gate, count| {
+                let handle = compio::runtime::spawn(worker(gate, count, async || {
+                    compio::runtime::submit(CompioNop)
+                        .await
+                        .0
+                        .expect("Compio NOP");
+                }));
+                async move { handle.await.expect("Compio worker") }
+            }));
+        }
+        "glommio" => {
+            profile
+                .glommio()
+                .make()
+                .expect("build Glommio")
+                .run(run(name, |gate, count| {
+                    let submitter = glommio::nop::NopSubmitter::new();
+                    glommio::spawn_local(worker(gate, count, async move || {
+                        submitter.run_nop().await.expect("Glommio NOP");
+                    }))
+                }))
+        }
+        _ => panic!("unknown runtime {name:?}; expected {RUNTIMES}"),
     }
 }
 
-impl AsyncExecutor for &RuntimeDecorator {
-    fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
-        self.0.block_on(future).expect("block on")
+struct Gate {
+    ready: oneshot::Sender<()>,
+    start: Rc<Notify>,
+}
+
+async fn worker(gate: Gate, count: usize, nop: impl AsyncFn()) {
+    // All workers are local: the controller cannot resume before we park.
+    gate.ready.send(()).expect("controller disappeared");
+    gate.start.notified().await;
+    for _ in 0..count {
+        nop().await;
     }
 }
 
-fn bench_nop_arctic(c: &mut Criterion) {
-    let rt = RuntimeDecorator::new();
-    let mut group = c.benchmark_group("nop_arctic");
-
-    for tasks_count in TASK_COUNTS.iter().copied() {
-        group.bench_function(BenchmarkId::from_parameter(tasks_count), |b| {
-            b.to_async(&rt).iter_custom(|iters| async move {
-                let nops_per_task = TOTAL_NOPS / tasks_count;
-                let total_duration = Rc::new(RefCell::new(Duration::ZERO));
-
-                for _ in 0..iters {
-                    let mut join_handles = Vec::with_capacity(tasks_count);
-                    let barrier = Rc::new(Barrier::new(tasks_count));
-
-                    for _ in 0..tasks_count {
-                        let barrier = Rc::clone(&barrier);
-                        let total_duration = Rc::clone(&total_duration);
-
-                        let join_handle = arctic_rt::spawn(async move {
-                            barrier.wait().await;
-
-                            for _ in 0..nops_per_task {
-                                let started_at = Instant::now();
-                                black_box(Op::nop().await.flatten().expect("nop"));
-                                let elapsed = started_at.elapsed();
-                                *total_duration.borrow_mut() += elapsed;
-                            }
-                        })
-                        .expect("spawn");
-
-                        join_handles.push(join_handle);
-                    }
-
-                    for join_handle in join_handles {
-                        join_handle.await.expect("join");
-                    }
-                }
-
-                Rc::into_inner(total_duration)
-                    .expect("single reference")
-                    .into_inner()
-            });
-        });
+async fn run<H: Future<Output = ()>>(name: &str, spawn: impl Fn(Gate, usize) -> H) {
+    for tasks in TASK_COUNTS {
+        batch(&spawn, tasks, 10_000, false).await;
+        let mut times = [Duration::ZERO; RUNS];
+        for time in &mut times {
+            *time = batch(&spawn, tasks, TOTAL_NOPS, false).await.elapsed;
+        }
+        times.sort_unstable();
+        let memory = batch(&spawn, tasks, TOTAL_NOPS, true).await;
+        metrics::print(
+            name,
+            &format!("nop/{tasks}"),
+            TOTAL_NOPS,
+            times[RUNS / 2],
+            memory,
+        );
     }
-
-    group.finish()
 }
 
-criterion_group!(benches, bench_nop_arctic);
-criterion_main!(benches);
+async fn batch<H: Future<Output = ()>>(
+    spawn: &impl Fn(Gate, usize) -> H,
+    tasks: usize,
+    total: usize,
+    memory: bool,
+) -> Sample {
+    assert_eq!(total % tasks, 0);
+    // Drop readiness channels before sampling. Notify keeps its waiter list
+    // inside the worker futures, so opening the gate doesn't free heap buffers.
+    let start = Rc::new(Notify::new());
+    let mut ready = Vec::with_capacity(tasks);
+    let mut handles = Vec::with_capacity(tasks);
+    for _ in 0..tasks {
+        let (tx, rx) = oneshot::channel();
+        ready.push(rx);
+        let gate = Gate {
+            ready: tx,
+            start: start.clone(),
+        };
+        handles.push(spawn(gate, total / tasks));
+    }
+    for rx in ready {
+        rx.await.expect("worker failed before measurement");
+    }
+    // Use wall time for the whole batch: individual workers' waits overlap.
+    let measurement = Measurement::start(memory);
+    start.notify_waiters();
+    for handle in handles.drain(..) {
+        handle.await;
+    }
+    measurement.finish()
+}
