@@ -14,7 +14,8 @@ pub struct SendZc {
     #[serde(default = "enabled")]
     pub(super) enabled: bool,
     port: u16,
-    connections: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) connections: Vec<usize>,
     bytes_per_connection: usize,
     #[serde(deserialize_with = "sizes")]
     payload_bytes: Vec<usize>,
@@ -26,7 +27,8 @@ pub struct TcpMulti {
     #[serde(default = "enabled")]
     pub(super) enabled: bool,
     port: u16,
-    connections: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) connections: Vec<usize>,
     requests_per_connection: u32,
     #[serde(deserialize_with = "sizes")]
     payload_bytes: Vec<usize>,
@@ -38,7 +40,8 @@ pub struct UdpMulti {
     #[serde(default = "enabled")]
     pub(super) enabled: bool,
     port: u16,
-    clients: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) clients: Vec<usize>,
     requests_per_client: u32,
     timeout_ms: u64,
     #[serde(deserialize_with = "sizes")]
@@ -51,7 +54,8 @@ pub struct TcpBuffers {
     #[serde(default = "enabled")]
     pub(super) enabled: bool,
     port: u16,
-    connections: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) connections: Vec<usize>,
     requests_per_connection: u32,
     pub buffer_bytes: usize,
     #[serde(deserialize_with = "sizes")]
@@ -63,12 +67,13 @@ impl Config {
         &'a self,
         run: usize,
         spec: &SendZc,
+        connections: usize,
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
         let address = self.machines.server.endpoint(spec.port, Role::Server)?;
 
         ensure!(
-            (1..=256).contains(&spec.connections),
+            (1..=256).contains(&connections),
             "send_zc connections must be 1..=256"
         );
 
@@ -76,7 +81,7 @@ impl Config {
         let bytes = spec.bytes_per_connection;
 
         ensure!(
-            bytes > 0 && bytes.checked_mul(spec.connections).is_some(),
+            bytes > 0 && bytes.checked_mul(connections).is_some(),
             "invalid send_zc byte count"
         );
 
@@ -93,8 +98,9 @@ impl Config {
 
             for mode in [SendMode::Send, SendMode::SendZc] {
                 let params = json!(SendLoad {
+                    warmup_ms: self.warmup_ms(),
                     address,
-                    connections: spec.connections,
+                    connections,
                     bytes_per_connection: bytes,
                     payload_bytes,
                     mode,
@@ -103,6 +109,7 @@ impl Config {
                 plans.push(Plan {
                     run,
                     runtime: Runtime::Arctic,
+                    concurrency: connections,
                     feature: Some(Feature::Send(mode)),
                     payload_bytes,
                     profile: None,
@@ -131,11 +138,11 @@ impl Config {
         &'a self,
         run: usize,
         spec: &TcpBuffers,
+        connections: usize,
         modes: [BufferMode; 2],
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
         let address = self.machines.server.endpoint(spec.port, Role::Server)?;
-        let connections = spec.connections;
         let buffer_bytes = spec.buffer_bytes;
 
         ensure!(
@@ -169,6 +176,7 @@ impl Config {
             }
 
             let load = EchoLoad {
+                warmup_ms: self.warmup_ms(),
                 address,
                 connections,
                 payload_bytes,
@@ -188,6 +196,7 @@ impl Config {
                 plans.push(Plan {
                     run,
                     runtime: Runtime::Arctic,
+                    concurrency: connections,
                     feature: Some(Feature::Buffer(mode)),
                     payload_bytes,
                     profile: None,
@@ -216,12 +225,12 @@ impl Config {
         &'a self,
         run: usize,
         scenario: &Scenario,
+        clients: usize,
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
-        let (port, clients, iterations, sizes, work) = match scenario {
+        let (port, iterations, sizes, work) = match scenario {
             Scenario::TcpMulti(s) => (
                 s.port,
-                s.connections,
                 s.requests_per_connection,
                 s.payload_bytes.as_slice(),
                 MultiWork::Tcp,
@@ -229,15 +238,10 @@ impl Config {
             Scenario::UdpMulti(s) => {
                 ensure!((1..=60000).contains(&s.timeout_ms), "invalid UDP timeout");
                 let peer = self.machines.loadgen.endpoint(s.port, Role::Loadgen)?;
-
-                let work = MultiWork::Udp {
-                    peer,
-                    clients: s.clients,
-                };
+                let work = MultiWork::Udp { peer, clients };
 
                 (
                     s.port,
-                    s.clients,
                     s.requests_per_client,
                     s.payload_bytes.as_slice(),
                     work,
@@ -266,6 +270,7 @@ impl Config {
                         (
                             "tcp-echo-loadgen",
                             json!(EchoLoad {
+                                warmup_ms: self.warmup_ms(),
                                 address,
                                 connections: clients,
                                 requests_per_connection: iterations,
@@ -295,6 +300,7 @@ impl Config {
                         (
                             "udp-echo-loadgen",
                             json!(UdpLoad {
+                                warmup_ms: self.warmup_ms(),
                                 address,
                                 local: Some(peer),
                                 clients,
@@ -322,6 +328,7 @@ impl Config {
                 plans.push(Plan {
                     run,
                     runtime: Runtime::Arctic,
+                    concurrency: clients,
                     feature: Some(feature),
                     payload_bytes,
                     profile: None,

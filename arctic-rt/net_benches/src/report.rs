@@ -689,6 +689,7 @@ fn render(
     for group in groups {
         let (plan, _) = group[0];
         let scenario = &config.runs[plan.run];
+        let settings = scenario.settings(plan.concurrency)?;
 
         let name = match scenario {
             Scenario::SendZc(_) => "TCP send vs send_zc",
@@ -837,7 +838,9 @@ fn render(
             let distributions: BTreeMap<_, _> = titles.iter().zip(&row.stats).collect();
 
             statistics.push(json!({
-                "scenario": scenario, "profile": plan.profile, "payload_bytes": plan.payload_bytes,
+                "warmup_ms": config.warmup_ms(),
+                "scenario": settings, "profile": plan.profile, "payload_bytes": plan.payload_bytes,
+                "concurrency": plan.concurrency,
                 "runtime": plan.runtime, "series": runtime, "attempts": attempts,
                 "successful": row.successes, "metrics": distributions,
             }));
@@ -854,17 +857,21 @@ fn render(
 
         let bytes = plan.payload_bytes;
 
-        let size = match plan.half_close {
+        let mut size = match plan.half_close {
             Some(spec) => format!(
                 "{} request → {} response",
                 size_label(bytes),
                 size_label(spec.response_bytes)
             ),
             None if plan.idle_ms.is_some() => {
-                format!("{} connections", plan.driver.params["connections"])
+                format!("{} connections", plan.concurrency)
             }
             None => size_label(bytes),
         };
+
+        if plan.idle_ms.is_none() && scenario.udp_flow().is_none() {
+            size = format!("{size} · concurrency {}", plan.concurrency);
+        }
 
         let profile = serde_json::to_value(plan.profile)?;
 
@@ -905,7 +912,7 @@ fn render(
         sections.push(json!({
             "changes": changes.join(" · "), "send": is_send, "buffers": is_buffers, "multi": is_feature && !is_send && !is_buffers,
             "fixed": is_fixed, "receive_counters": is_feature && !is_send,
-            "id": id, "number": plan.run + 1, "run": config.runs[plan.run], "size": size,
+            "id": id, "number": plan.run + 1, "run": settings, "size": size,
             "profile": plan.profile, "streaming": is_streaming, "slow": is_slow,
             "name": name, "churn": is_churn || plan.half_close.is_some(),
             "idle_ms": plan.idle_ms, "abrupt": is_abrupt, "udp": is_udp, "flow": flow, "bursts": bursts,
@@ -928,6 +935,7 @@ fn render(
     let has_tcp = plans.iter().any(|p| !config.runs[p.run].is_udp());
 
     let context = json!({
+        "warmup_ms": config.warmup_ms(),
         "feature": is_feature, "repetitions": config.repetitions(), "repeated": config.repetitions() > 1,
         "environment": environment.html(is_feature, has_tcp, has_udp), "sections": sections, "css": include_str!("style.css"),
         "summary_css": summary::CSS,
@@ -1014,6 +1022,8 @@ mod tests {
         input["scenarios"]["udp_receive"]["enabled"] = false.into();
         input["scenarios"]["udp_burst"]["enabled"] = false.into();
         input["scenarios"]["tcp_echo"]["payload_bytes"] = 64.into();
+        input["scenarios"]["tcp_echo"]["connections"] = vec![1, 32].into();
+        input["scenarios"]["tcp_proxy"]["connections"] = 8.into();
         input["scenarios"]["tcp_proxy"]["profiles"] = vec!["small_packets"].into();
         let config: Config = input.try_into()?;
         let plans = config.plans()?;
@@ -1027,6 +1037,12 @@ mod tests {
             },
             Measurement {
                 file: "002.json".into(),
+                counters: None,
+                samples: Vec::new(),
+                result: Err("<other failure>".into()),
+            },
+            Measurement {
+                file: "003.json".into(),
                 counters: None,
                 samples: Vec::new(),
                 result: Ok(Metrics::Exchange {
@@ -1043,8 +1059,12 @@ mod tests {
         ];
 
         let results = results.map(|measurement| vec![measurement]);
-        let (page, _) = render(&config, &plans, &results, &Environment::default())?;
-        assert_eq!(page.matches("<section id=\"scenario-").count(), 2);
+        let (page, stats) = render(&config, &plans, &results, &Environment::default())?;
+        assert_eq!(stats[0]["scenario"]["connections"], 1);
+        assert_eq!(stats[1]["scenario"]["connections"], 32);
+        assert_eq!(page.matches("TCP echo · 64 B · concurrency 1").count(), 2);
+        assert_eq!(page.matches("TCP echo · 64 B · concurrency 32").count(), 2);
+        assert_eq!(page.matches("<section id=\"scenario-").count(), 3);
         assert!(page.contains("href=\"#scenario-2\""));
         assert!(page.contains("&lt;failed&gt;"));
         assert!(page.contains("1234.00"));

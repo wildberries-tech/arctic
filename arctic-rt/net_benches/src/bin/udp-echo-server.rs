@@ -9,6 +9,7 @@ use std::thread::Builder;
 use anyhow::{Result, anyhow, ensure};
 use arctic_rt::io::msg::MsgHdr;
 use compio::BufResult;
+use net_benches::traffic::UDP_WARMUP;
 use net_benches::{Runtime, UdpServer, parameters, sockets};
 use serde_json::json;
 use smol::LocalExecutor;
@@ -17,7 +18,29 @@ use crate::profile::Profile;
 
 static ECHOED: AtomicU64 = AtomicU64::new(0);
 
-async fn serve<B>(
+trait EchoBuffer {
+    fn is_warmup(&mut self) -> Result<bool>;
+}
+
+impl EchoBuffer for Vec<u8> {
+    fn is_warmup(&mut self) -> Result<bool> {
+        Ok(self.first().is_some_and(|byte| byte & UDP_WARMUP != 0))
+    }
+}
+
+impl EchoBuffer for MsgHdr<Vec<u8>> {
+    fn is_warmup(&mut self) -> Result<bool> {
+        let mut buf = self
+            .pop_buffer()
+            .ok_or_else(|| anyhow!("missing UDP buffer"))?;
+
+        let result = buf.is_warmup();
+        self.add_buffer(buf);
+        result
+    }
+}
+
+async fn serve<B: EchoBuffer>(
     mut buffer: B,
     size: usize,
     echo: impl AsyncFn(B) -> Result<(usize, B)>,
@@ -37,8 +60,11 @@ async fn serve<B>(
     loop {
         let (sent, returned) = echo(buffer).await?;
         ensure!(sent == size, "short UDP send");
-        ECHOED.fetch_add(1, Ordering::Relaxed);
         buffer = returned;
+
+        if !buffer.is_warmup()? {
+            ECHOED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -150,5 +176,26 @@ fn main() -> Result<()> {
                 .await
             }))
         }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use arctic_rt::io::msg::MsgHdr;
+    use test_case::test_case;
+
+    use super::EchoBuffer;
+
+    #[test_case(0x80, true)]
+    #[test_case(0x7f, false)]
+    fn arctic_preserves_echo_buffer(byte: u8, expected: bool) -> Result<()> {
+        let mut msg = MsgHdr::new();
+        msg.add_buffer(vec![byte, 42]);
+        assert_eq!(msg.is_warmup()?, expected);
+        assert_eq!(msg.pop_buffer(), Some(vec![byte, 42]));
+        Ok(())
     }
 }

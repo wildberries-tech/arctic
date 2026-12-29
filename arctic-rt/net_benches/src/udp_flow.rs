@@ -61,6 +61,76 @@ static DUPLICATES: AtomicU64 = AtomicU64::new(0);
 static SPAN_NS: AtomicU64 = AtomicU64::new(0);
 static COMPLETE_BURSTS: AtomicU64 = AtomicU64::new(0);
 
+async fn warm_up(
+    mut buf: Vec<u8>,
+    tag: u32,
+    duration: Duration,
+    burst: Option<Burst>,
+    transfer: &impl AsyncFn(Vec<u8>) -> Result<(usize, Vec<u8>)>,
+) -> Result<(u64, Vec<u8>)> {
+    if duration.is_zero() {
+        return Ok((0, buf));
+    }
+
+    // Adjacent tags are reserved for successive runs on the same port.
+    buf[..4].copy_from_slice(&(tag ^ (1 << 31)).to_be_bytes());
+    let size = buf.len();
+    let gap = burst.map_or(Duration::ZERO, |b| Duration::from_micros(b.gap_us));
+    let mut sent = 0u64;
+    let mut in_burst = 0u64;
+    let start = Instant::now();
+
+    // One-way traffic has no backpressure. Limit both packets and bytes per millisecond.
+    let batch = (32 * 1024 / size).clamp(1, 32) as u64;
+    let pause = Duration::from_millis(1);
+    let mut window = start;
+
+    loop {
+        buf[4..8].copy_from_slice(&(sent as u32).to_be_bytes());
+        let (n, returned) = transfer(buf).await?;
+        ensure!(n == size, "short UDP warmup send");
+        buf = returned;
+        sent += 1;
+        in_burst += 1;
+
+        let mut delay = Duration::ZERO;
+
+        if burst.is_some_and(|b| in_burst == u64::from(b.size)) {
+            in_burst = 0;
+            delay = gap;
+        }
+
+        let is_batch_end = sent.is_multiple_of(batch);
+
+        if is_batch_end {
+            delay = delay.max(pause.saturating_sub(window.elapsed()));
+        }
+
+        // Leave room to drain the last batch, even if the deadline cuts a burst short.
+        let drain = pause.max(gap);
+
+        if start.elapsed().saturating_add(delay) >= duration {
+            thread::sleep(drain);
+            break;
+        }
+
+        if !delay.is_zero() {
+            thread::sleep(delay);
+
+            if start.elapsed() >= duration {
+                thread::sleep(drain.saturating_sub(delay));
+                break;
+            }
+        }
+
+        if is_batch_end {
+            window = Instant::now();
+        }
+    }
+
+    Ok((sent, buf))
+}
+
 pub async fn run(
     flow: UdpFlow,
     transfer: impl AsyncFn(Vec<u8>) -> Result<(usize, Vec<u8>)>,
@@ -107,7 +177,11 @@ pub async fn run(
     let tag = flow.tag.to_be_bytes();
 
     if flow.is_sender {
-        let mut buf = vec![0x5a; size];
+        let duration = Duration::from_millis(flow.warmup_ms);
+
+        let (warmup_sent, mut buf) =
+            warm_up(vec![0x5a; size], flow.tag, duration, flow.burst, &transfer).await?;
+
         buf[..4].copy_from_slice(&tag);
         let batch = flow.burst.map_or(flow.datagrams, |b| b.size);
         let gap = flow.burst.map(|b| Duration::from_micros(b.gap_us));
@@ -127,7 +201,14 @@ pub async fn run(
         }
 
         let seconds = start.elapsed().as_secs_f64();
-        let report = json!({"sent": flow.datagrams, "send_s": seconds, "socket": socket});
+
+        let report = json!({
+            "warmup_sent": warmup_sent,
+            "sent": flow.datagrams,
+            "send_s": seconds,
+            "socket": socket,
+        });
+
         writeln!(io::stdout(), "{report}")?;
         return Ok(());
     }
@@ -177,11 +258,43 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use anyhow::Result;
 
     use crate::Burst;
 
-    use super::{BurstCounts, SequenceSet};
+    use super::{BurstCounts, SequenceSet, warm_up};
+
+    #[test]
+    fn disabled_warmup_does_not_transfer() -> Result<()> {
+        let transfer = async |_: Vec<u8>| Err(anyhow::anyhow!("unexpected warmup send"));
+        let result = smol::block_on(warm_up(vec![0; 8], 1, Duration::ZERO, None, &transfer))?;
+        assert_eq!(result, (0, vec![0; 8]));
+        Ok(())
+    }
+
+    #[test]
+    fn warmup_uses_a_distinct_tag_and_leaves_a_burst_gap() -> Result<()> {
+        let burst = Burst {
+            size: 2,
+            gap_us: 20_000,
+        };
+
+        let duration = Duration::from_millis(5);
+
+        let transfer = async |buf: Vec<u8>| {
+            assert_ne!(buf[..4], 42u32.to_be_bytes());
+            Ok((buf.len(), buf))
+        };
+
+        let start = Instant::now();
+        let future = warm_up(vec![0; 8], 42, duration, Some(burst), &transfer);
+        let (sent, _) = smol::block_on(future)?;
+        assert!((1..=2).contains(&sent));
+        assert!(start.elapsed() >= Duration::from_micros(burst.gap_us));
+        Ok(())
+    }
 
     #[test]
     fn burst_completion_ignores_duplicates_and_reordering() -> Result<()> {

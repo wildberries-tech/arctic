@@ -8,10 +8,11 @@ use std::thread::Builder;
 
 use anyhow::{Result, ensure};
 use arctic_rt::acquire_provided_group;
-use arctic_rt::buffer::{BufferView, SliceTrait};
+use arctic_rt::buffer::{BufferView, SliceTrait, as_slice_from_view};
 use arctic_rt::io::traits::{Device, SocketDevice};
 use arctic_rt::io::{SharedFd, TcpListener, UdpSocket};
 use arctic_rt::op::Op;
+use net_benches::traffic::{TCP_WARMUP, TCP_WARMUP_END, UDP_WARMUP};
 use net_benches::{ARCTIC_BACKLOG, MultiServer, MultiWork, client_address, parameters, sockets};
 use serde_json::json;
 use smol::stream::StreamExt;
@@ -52,7 +53,6 @@ async fn echo<B: BufferView>(fd: &SharedFd, buf: B, len: usize, server: MultiSer
         "invalid datagram size"
     );
 
-    RESULTS.fetch_add(1, Ordering::Relaxed);
     let mut pending = buf.slice(..len)?;
 
     while !pending.is_empty() {
@@ -68,12 +68,34 @@ async fn echo<B: BufferView>(fd: &SharedFd, buf: B, len: usize, server: MultiSer
 async fn receive(fd: SharedFd, server: MultiServer) -> Result<()> {
     let size = server.payload_bytes;
     let is_tcp = matches!(server.work, MultiWork::Tcp);
+    let mut is_measuring = false;
+
+    // TCP drains all warm-up blocks before sequence zero. UDP can deliver late packets.
+    let record = |is_measuring: &mut bool, first: u8| {
+        let is_warmup = if is_tcp {
+            !*is_measuring && matches!(first, TCP_WARMUP_END | TCP_WARMUP)
+        } else {
+            first & UDP_WARMUP != 0
+        };
+
+        if is_warmup {
+            return false;
+        }
+
+        if !*is_measuring {
+            // Include the receive already in flight at the phase boundary.
+            SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
+            *is_measuring = true;
+        }
+
+        RESULTS.fetch_add(1, Ordering::Relaxed);
+        true
+    };
 
     if !server.is_multi {
         let mut buf = vec![0; size];
 
         loop {
-            SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
             let (result, returned) = Op::recv(&fd, buf, 0).await?;
             let len = result?;
 
@@ -81,20 +103,35 @@ async fn receive(fd: SharedFd, server: MultiServer) -> Result<()> {
                 return Ok(());
             }
 
+            let is_measured = returned
+                .first()
+                .is_some_and(|&byte| record(&mut is_measuring, byte));
+
             buf = echo(&fd, returned, len, server).await?;
+
+            if is_measured {
+                SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
     loop {
         let ring = acquire_provided_group(size)?;
         let mut chunks = Op::recv_multi(&fd, ring, 0)?;
-        SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
+
+        if is_measuring {
+            SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
+        }
+
         let mut is_exhausted = false;
 
         while let Some(item) = chunks.next().await {
             let chunk = match item? {
                 Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                    EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+                    if is_measuring {
+                        EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+                    }
+
                     is_exhausted = true;
                     break;
                 }
@@ -105,6 +142,10 @@ async fn receive(fd: SharedFd, server: MultiServer) -> Result<()> {
 
             if is_tcp && len == 0 {
                 return Ok(());
+            }
+
+            if let Some(&first) = as_slice_from_view(&chunk).first() {
+                record(&mut is_measuring, first);
             }
 
             echo(&fd, chunk, len, server).await?;

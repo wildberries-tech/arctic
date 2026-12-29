@@ -68,11 +68,15 @@ struct Machines {
 #[serde(default, deny_unknown_fields)]
 struct Measurement {
     repetitions: usize,
+    warmup_ms: u64,
 }
 
 impl Default for Measurement {
     fn default() -> Self {
-        Self { repetitions: 1 }
+        Self {
+            repetitions: 1,
+            warmup_ms: 0,
+        }
     }
 }
 
@@ -146,6 +150,39 @@ pub enum Scenario {
 }
 
 impl Scenario {
+    fn levels(&self) -> &[usize] {
+        match self {
+            Self::Echo(s) | Self::Streaming(s) => &s.connections,
+            Self::Proxy(s) => &s.connections,
+            Self::ConnectionChurn(s) | Self::Abrupt(s) => &s.connections,
+            Self::HalfClose(s) => &s.connections,
+            Self::Idle(s) => &s.connections,
+            Self::SendZc(s) => &s.connections,
+            Self::TcpMulti(s) => &s.connections,
+            Self::ProvidedBuffers(s) | Self::FixedBuffers(s) => &s.connections,
+            Self::UdpEcho(s) => &s.clients,
+            Self::UdpMulti(s) => &s.clients,
+            Self::UdpSend(_) | Self::UdpReceive(_) | Self::UdpBurst(_) => &[1],
+        }
+    }
+
+    pub fn settings(&self, concurrency: usize) -> Result<Value> {
+        let mut settings = serde_json::to_value(self)?;
+
+        // Reports describe the selected level and keep the original scalar JSON fields.
+        if self.udp_flow().is_none() {
+            let key = if self.is_udp() {
+                "clients"
+            } else {
+                "connections"
+            };
+
+            settings[key] = concurrency.into();
+        }
+
+        Ok(settings)
+    }
+
     pub fn is_udp(&self) -> bool {
         matches!(self, Self::UdpEcho(_) | Self::UdpMulti(_)) || self.udp_flow().is_some()
     }
@@ -280,6 +317,7 @@ impl Feature {
 #[derive(Debug)]
 pub struct Plan<'a> {
     pub run: usize,
+    pub concurrency: usize,
     pub runtime: Runtime,
     pub feature: Option<Feature>,
     pub payload_bytes: usize,
@@ -293,6 +331,7 @@ pub struct Plan<'a> {
 impl<'a> Plan<'a> {
     pub fn same_group(&self, other: &Self) -> bool {
         self.run == other.run
+            && self.concurrency == other.concurrency
             && self.profile == other.profile
             && self.payload_bytes == other.payload_bytes
             && self.half_close == other.half_close
@@ -334,6 +373,10 @@ fn validate_list<T: PartialEq>(values: &[T], name: &str) -> Result<()> {
 }
 
 impl Config {
+    pub fn warmup_ms(&self) -> u64 {
+        self.measurement.warmup_ms
+    }
+
     pub fn repetitions(&self) -> usize {
         self.measurement.repetitions
     }
@@ -343,14 +386,25 @@ impl Config {
             (1..=100).contains(&self.repetitions()),
             "measurement.repetitions must be in 1..=100"
         );
+
+        ensure!(
+            self.warmup_ms() <= 60_000,
+            "measurement.warmup_ms must be in 0..=60000"
+        );
+
         ensure!(!self.runs.is_empty(), "no enabled scenarios");
         self.machines.loadgen.validate(Role::Loadgen)?;
         self.machines.server.validate(Role::Server)?;
         let mut plans = Vec::new();
 
         for (i, run) in self.runs.iter().enumerate() {
-            self.expand(i, run, &mut plans)
-                .with_context(|| format!("run {}", i + 1))?;
+            let levels = run.levels();
+            validate_list(levels, "concurrency level").with_context(|| format!("run {}", i + 1))?;
+
+            for &level in levels {
+                self.expand(i, run, level, &mut plans)
+                    .with_context(|| format!("run {}, concurrency {level}", i + 1))?;
+            }
         }
 
         Ok(plans)
@@ -360,6 +414,7 @@ impl Config {
         &'a self,
         run: usize,
         scenario: &Scenario,
+        level: usize,
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
         match scenario {
@@ -367,25 +422,25 @@ impl Config {
                 self.expand_flow(run, spec, scenario, plans)
             }
             Scenario::TcpMulti(_) | Scenario::UdpMulti(_) => {
-                self.expand_multi(run, scenario, plans)
+                self.expand_multi(run, scenario, level, plans)
             }
             Scenario::ProvidedBuffers(spec) => {
                 let modes = [BufferMode::Plain, BufferMode::Provided];
-                self.expand_buffers(run, spec, modes, plans)
+                self.expand_buffers(run, spec, level, modes, plans)
             }
             Scenario::FixedBuffers(spec) => {
                 let modes = [BufferMode::PlainReadWrite, BufferMode::Fixed];
-                self.expand_buffers(run, spec, modes, plans)
+                self.expand_buffers(run, spec, level, modes, plans)
             }
-            Scenario::SendZc(spec) => self.expand_send(run, spec, plans),
-            Scenario::UdpEcho(spec) => self.expand_udp(run, spec, plans),
+            Scenario::SendZc(spec) => self.expand_send(run, spec, level, plans),
+            Scenario::UdpEcho(spec) => self.expand_udp(run, spec, level, plans),
             Scenario::Echo(_)
             | Scenario::Streaming(_)
             | Scenario::Proxy(_)
             | Scenario::Idle(_)
             | Scenario::HalfClose(_)
             | Scenario::ConnectionChurn(_)
-            | Scenario::Abrupt(_) => self.expand_tcp(run, scenario, plans),
+            | Scenario::Abrupt(_) => self.expand_tcp(run, scenario, level, plans),
         }
     }
 }
@@ -409,7 +464,18 @@ mod tests {
         let expected: Vec<_> = (0..plans.len()).map(|index| (index, 0)).collect();
 
         assert_eq!(config.repetitions(), 1);
+        assert_eq!(config.warmup_ms(), 0);
         assert_eq!(schedule(&plans, config.repetitions()), expected);
+    }
+
+    #[test_case(0, true)]
+    #[test_case(60_000, true)]
+    #[test_case(60_001, false)]
+    fn warmup_limits(ms: i64, is_valid: bool) {
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        input["measurement"]["warmup_ms"] = ms.into();
+        let config: Config = input.try_into().expect("valid config syntax");
+        assert_eq!(config.plans().is_ok(), is_valid);
     }
 
     #[test_case(0, false)]
@@ -421,6 +487,51 @@ mod tests {
         input["measurement"]["repetitions"] = repetitions.into();
         let config: Config = input.try_into().expect("valid config syntax");
         assert_eq!(config.plans().is_ok(), is_valid);
+    }
+
+    #[test_case("tcp_echo", "connections")]
+    #[test_case("udp_echo", "clients")]
+    #[test_case("tcp_recv_multi", "connections")]
+    #[test_case("udp_recv_multi", "clients")]
+    #[test_case("send_zc", "connections")]
+    #[test_case("tcp_fixed_buffers", "connections")]
+    #[test_case("tcp_provided_buffers", "connections")]
+    fn levels_preserve_order_and_rotate_independently(section: &str, key: &str) {
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        let scenarios = input["scenarios"].as_table_mut().expect("scenario table");
+        scenarios.retain(|name, _| name == section);
+        let spec = &mut scenarios[section];
+        spec["enabled"] = true.into();
+        spec[key] = vec![8, 1].into();
+        spec["payload_bytes"] = 64.into();
+
+        if spec.get("runtimes").is_some() {
+            spec["runtimes"] = vec!["arctic", "tokio"].into();
+        }
+
+        let config: Config = input.try_into().expect("valid config");
+        let plans = config.plans().expect("valid sweep");
+        assert_eq!(plans.len(), 4);
+
+        for (plan, level) in plans.iter().zip([8, 8, 1, 1]) {
+            assert_eq!(plan.concurrency, level);
+            assert_eq!(plan.driver.params[key], level);
+        }
+
+        let order = schedule(&plans, 2);
+
+        let expected = [
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (2, 0),
+            (3, 0),
+            (3, 1),
+            (2, 1),
+        ];
+
+        assert_eq!(order, expected);
     }
 
     #[test]
@@ -477,7 +588,7 @@ mod tests {
         config.machines.upstream = None;
 
         let plans = config.plans().expect("valid two-machine plan");
-        assert_eq!(plans.len(), 21);
+        assert_eq!(plans.len(), 84);
         assert_eq!(plans[0].services.len(), 1);
         let is_streaming = active == "tcp_streaming";
         assert_eq!(plans[0].driver.params["streaming_echo"], is_streaming);
@@ -525,10 +636,12 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 210);
+        assert_eq!(plans.len(), 651);
         let echo = &plans[0];
 
-        for plan in &plans[42..84] {
+        let proxies = plans.iter().filter(|plan| plan.profile.is_some());
+
+        for plan in proxies {
             let backend = &plan.services[0];
             let proxy = &plan.services[1];
             assert_eq!(backend.role, Role::Upstream);
@@ -541,8 +654,7 @@ mod tests {
 
     #[test]
     fn idle_connections_are_not_limited_by_loadgen_threads() {
-        let input = EXAMPLE.replace("connections = 1000", "connections = 10000");
-        let mut config: Config = toml::from_str(&input).expect("valid idle config");
+        let mut config: Config = toml::from_str(EXAMPLE).expect("valid idle config");
 
         config
             .runs
@@ -550,8 +662,8 @@ mod tests {
 
         config.machines.upstream = None;
         let plans = config.plans().expect("idle needs only two machines");
-        assert_eq!(plans.len(), 7);
-        assert_eq!(plans[0].driver.params["connections"], 10000);
+        assert_eq!(plans.len(), 28);
+        assert_eq!(plans[27].driver.params["connections"], 50000);
         assert_eq!(plans[0].idle_ms, Some(5000));
     }
 
@@ -568,7 +680,11 @@ mod tests {
     #[test_case("10.0.0.1", "10.0.0.2"; "identical UDP endpoints")]
     #[test_case("timeout_ms = 100", "timeout_ms = 0"; "no UDP timeout")]
     #[test_case("idle_ms = 5000", "idle_ms = 0"; "no idle time")]
-    #[test_case("connections = 1000", "connections = 0"; "no idle sockets")]
+    #[test_case("connections = [100, 1000, 10000, 50000]", "connections = 0"; "no idle sockets")]
+    #[test_case("connections = [1, 8, 32, 128]", "connections = []"; "empty levels")]
+    #[test_case("connections = [1, 8, 32, 128]", "connections = [1, 8, 1]"; "duplicate level")]
+    #[test_case("connections = [1, 8, 32, 128]", "connections = [8, 1025]"; "invalid second TCP level")]
+    #[test_case("clients = [1, 8, 32, 128]", "clients = [8, 0]"; "invalid second UDP level")]
     #[test_case("cycles_per_client = 256", "cycles_per_client = 0"; "empty churn")]
     #[test_case("request_bytes = 4096", "request_bytes = 0"; "empty half-close request")]
     #[test_case("[4096, 65536, 1048576]", "[4096, 4096]"; "duplicate half-close response")]

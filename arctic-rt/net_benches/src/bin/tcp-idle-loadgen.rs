@@ -1,5 +1,6 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -38,6 +39,10 @@ fn main() -> Result<()> {
         sockets.first().context("missing idle socket")?,
         libc::IPPROTO_TCP,
     );
+
+    if load.warmup_ms > 0 {
+        thread::sleep(Duration::from_millis(load.warmup_ms));
+    }
 
     writeln!(io::stdout(), "READY")?;
     io::stdout().flush()?;

@@ -14,7 +14,7 @@
     {{ else }}<h1>Network · runtime comparison</h1>{{ endif }}
     <p>Matched profile · single-threaded executors · suite start {environment.timestamp} ms since Unix epoch</p>
     <p>↑ Higher is better · ↓ Lower is better · Each chart starts at zero and scales independently.</p>
-    <p>{repetitions} run(s) per variant · <a href="{{ if feature }}io-uring{{ else }}index{{ endif }}.stats.json">Aggregate JSON</a></p>
+    <p>{repetitions} run(s) per variant · Warm-up per run: {warmup_ms} ms (excluded from measurements) · <a href="{{ if feature }}io-uring{{ else }}index{{ endif }}.stats.json">Aggregate JSON</a></p>
     {{ if repeated }}
     <p>Bars show medians across successful runs. Whiskers and brackets show the middle 50% (Q1–Q3), not confidence intervals. RTT percentiles are measured within each run before aggregation. Incomplete series are not ranked.</p>
     {{ endif }}

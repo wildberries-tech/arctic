@@ -80,6 +80,7 @@ fn handle(mut stream: TcpStream, traffic: Traffic) -> Result<()> {
     }
 
     stream.write_all(b"R")?;
+    traffic.warmup_upstream(&stream)?;
 
     if traffic.profile.is_streaming() {
         return traffic.upstream(&stream);
@@ -95,4 +96,66 @@ fn handle(mut stream: TcpStream, traffic: Traffic) -> Result<()> {
     // Let the client initiate close so TIME_WAIT stays off the proxy's listening port.
     ensure!(stream.read(&mut [0])? == 0, "trailing request data");
     Ok(())
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::thread;
+
+    use anyhow::{Result, anyhow};
+    use net_benches::traffic::configure;
+    use net_benches::{ProxyProfile, Traffic};
+    use test_case::test_case;
+
+    use super::handle;
+
+    #[test_case(ProxyProfile::SmallPackets, 1)]
+    #[test_case(ProxyProfile::LargePackets, 1)]
+    #[test_case(ProxyProfile::FullDuplex, 1)]
+    #[test_case(ProxyProfile::SlowClient, 1)]
+    #[test_case(ProxyProfile::SlowUpstream, 1)]
+    #[test_case(ProxyProfile::FullDuplex, 0)]
+    #[test_case(ProxyProfile::SmallPackets, 0)]
+    fn measured_protocol_after_warmup(profile: ProxyProfile, warmup_ms: u64) -> Result<()> {
+        let traffic = Traffic {
+            profile,
+            warmup_ms,
+            slow_read_us: 100,
+            chunks: 2,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        configure(&client)?;
+        let worker = thread::spawn(move || handle(server, traffic));
+        let mut ready = [0];
+        client.read_exact(&mut ready)?;
+        assert_eq!(ready, *b"R");
+
+        let blocks = traffic.warmup_client(&client)?;
+        assert_eq!(blocks > 0, warmup_ms > 0);
+
+        if profile.is_streaming() {
+            traffic.client(&client)?;
+        } else {
+            let frame = vec![0x42; profile.payload_bytes()];
+            let mut reply = vec![0; frame.len()];
+
+            for _ in 0..traffic.chunks {
+                client.write_all(&frame)?;
+                client.read_exact(&mut reply)?;
+                assert_eq!(reply, frame);
+            }
+
+            client.shutdown(Shutdown::Write)?;
+            assert_eq!(client.read(&mut ready)?, 0);
+        }
+
+        worker.join().map_err(|_| anyhow!("upstream panicked"))?
+    }
 }

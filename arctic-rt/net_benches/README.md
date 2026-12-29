@@ -27,13 +27,30 @@ measurements and writes the HTML report before returning a nonzero exit status.
 ```toml
 [measurement]
 repetitions = 5
+warmup_ms = 3000
 ```
 
 Set `repetitions` to 1–100 for both report types. Omitting it keeps a single run. For each
 scenario, payload and profile the runner executes every runtime or operation once per round.
 The first round follows the configured order. Later rounds rotate the starting position by one,
 so a pair runs A/B, B/A, A/B and so on. Each attempt starts fresh processes and connections.
-There is no discarded warm-up round. Repetitions multiply the total work and SSH launches.
+Repetitions multiply the total work and SSH launches.
+
+`warmup_ms` sets the target warm-up time before **each** attempt in both reports (0–60000 ms,
+default 0 for no warm-up). This uses the same processes and, for persistent workloads, the same
+connections and sockets as the measurement. Workers finish in-flight exchanges or batches before
+starting the timer, so the actual duration can be longer. Warm-up does not reduce the configured
+workload or contribute to throughput, RTT samples, operation counts or scores.
+
+- TCP streams drain warm-up data before measurement. UDP uses separate packet tags so delayed
+  warm-up packets do not count as measured replies or deliveries. One-way UDP warm-up is paced.
+- Churn, abrupt disconnects and half-close use fresh connections. Warm-up is paced to limit
+  TIME_WAIT buildup, with a budget of 4096 connections or one per client if there are more clients.
+- Idle connections settle for the configured time after their initial probes, before idle sampling.
+
+Attempt JSON records `warmup_ms` and, where applicable, separate `warmup_blocks`, `warmup_bytes`,
+`warmup_sent` or `warmup_connections` counters. For connection cycles, `total_accepted` and
+`total_resets` include warm-up while `accepted` and `resets` cover only measured cycles.
 
 `001.json` is the first attempt of the first variant. `001-r02.json` is its second attempt.
 `execution_order` records the actual start order across all variants. The HTML links to every
@@ -139,11 +156,29 @@ only when the proxy scenario is enabled. The section name assigns the role.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
   At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
   churn, half-close, idle, abrupt connections, UDP echo, UDP send, UDP receive and UDP burst in
-  that order, producing 210 variants and 1,050 measurements with five repetitions. The runner validates the configuration before building.
+  that order, producing 651 variants and 3,255 measurements with five repetitions. The runner validates the configuration before building.
 - Remote hosts need `sh` on `PATH`, standard Linux utilities (`mktemp`, `head`, `wc`, `chmod`, `rm`)
   and executable `/tmp`. SSH invokes `sh` explicitly, so the login shell can be Fish.
   Enable `io_uring` on the server for Arctic, Tokio Uring, Monoio, Glommio and Compio.
   Ensure file descriptor and thread limits allow the selected concurrency.
+
+## Concurrency levels
+
+Use a single integer or an ordered list of distinct positive integers in each scenario.
+The example uses `connections = [1, 8, 32, 128]` for TCP echo and
+`clients = [1, 8, 32, 128]` for UDP echo and UDP multishot. For a shorter run, replace a list
+with a single integer such as `connections = 8`. All TCP scenarios, including Arctic feature comparisons, support
+`connections` lists. One-way UDP send, receive and burst still use one socket pair.
+
+Each level runs every configured payload or profile. Runtime rotation, warm-up, repetitions,
+statistics and scores are independent for each combination. Three levels × three payloads ×
+seven runtimes × five repetitions give 315 measurements for TCP echo alone. The work **per
+client** stays constant, so higher concurrency also increases total work. For idle tests the
+level is the number of open sockets, not the number of load generator threads.
+
+Both HTML reports separate levels. Attempt and aggregate JSON include `concurrency` and the
+selected scalar `connections` or `clients` in the scenario settings. Check thread and file
+limits for the largest level and reserve enough consecutive ports for UDP multishot.
 
 ## Arctic io_uring features · send vs send_zc
 
@@ -320,7 +355,7 @@ completed cycles per wall-clock second. Mean connect time covers `connect_timeou
 maximum cycle times include connection setup, socket configuration, optional echo verification and
 close. The runner checks the completed count against the server's accepted count.
 
-The example opens 8 × 256 connections per runtime, or 14,336 across seven runtimes. The client
+At the highest level the example opens 128 × 256 = 32,768 connections per attempt. The client
 initiates close, so its ephemeral ports can remain in `TIME_WAIT` across measurements. If you
 exhaust the available ports, reduce `cycles_per_client` or wait before repeating the suite.
 Connection errors fail the measurement rather than being retried or counted as successes.
@@ -359,8 +394,8 @@ The report shows server process CPU usage (100% is one core) and resident memory
 the wake probes. RSS comes from `/proc/self/smaps_rollup` and excludes kernel socket memory.
 Mean and P99 wake RTT measure individual sequential probes, not a simultaneous wake-up burst.
 
-The example holds 1,000 connections for 5 seconds per runtime. Check `ulimit -n` on both hosts
-and the load generator's ephemeral port budget before increasing the count.
+The example holds 100, 1,000, 10,000 and 50,000 connections for 5 seconds each. Check `ulimit -n` on both hosts
+and the load generator's ephemeral port budget before running the larger levels.
 
 ## TCP abrupt connections
 
@@ -373,7 +408,7 @@ The report shows resets per second, mean connect time and mean and maximum cycle
 Timing ends on the client and does not include waiting for the server to process the final resets.
 The server counts `ECONNRESET` separately from EOF and other errors. At shutdown it allows up to
 two seconds for pending resets. The run fails unless accepted connections, observed resets and
-completed client cycles all match. The example generates 8 × 256 resets per runtime.
+completed client cycles all match. The highest level generates 128 × 256 resets per attempt.
 
 ## UDP echo
 

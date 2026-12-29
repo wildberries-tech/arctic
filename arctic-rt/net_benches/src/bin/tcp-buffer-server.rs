@@ -10,11 +10,12 @@ use std::process;
 use std::thread::Builder;
 
 use anyhow::{Context, Result, ensure};
-use arctic_rt::buffer::{BufferView, Slice, SliceTrait};
+use arctic_rt::buffer::{BufferView, Slice, SliceTrait, as_slice_from_view};
 use arctic_rt::io::traits::{Device, SocketDevice};
 use arctic_rt::io::{SharedFd, TcpListener};
 use arctic_rt::op::{Op, Operation};
 use arctic_rt::{acquire_fixed_buffer, acquire_provided_group};
+use net_benches::traffic::TCP_WARMUP;
 use net_benches::{ARCTIC_BACKLOG, BufferMode, BufferServer, parameters, sockets};
 use serde_json::json;
 
@@ -25,6 +26,19 @@ struct Counts {
     reads: u64,
     bytes: u64,
     exhausted: u64,
+}
+
+impl Counts {
+    fn record(&mut self, buffer: &impl BufferView, n: usize) {
+        // Warm-up blocks are all 0xff. The first measured request starts with zero.
+        if self.reads == 0 && as_slice_from_view(buffer).first() == Some(&TCP_WARMUP) {
+            self.exhausted = 0;
+            return;
+        }
+
+        self.reads += 1;
+        self.bytes += n as u64;
+    }
 }
 
 async fn verify_incremental(buffer_bytes: usize) -> Result<()> {
@@ -92,9 +106,8 @@ where
             return Ok(counts);
         }
 
+        counts.record(&returned, n);
         buffer = echo(returned, n, &write).await?;
-        counts.reads += 1;
-        counts.bytes += n as u64;
     }
 }
 
@@ -117,9 +130,8 @@ async fn provided(fd: &SharedFd, buffer_bytes: usize) -> Result<Counts> {
         }
 
         let buffer = view.context("missing provided buffer")?;
+        counts.record(&buffer, n);
         echo(buffer, n, |buf| Op::send(fd, buf, libc::MSG_NOSIGNAL)).await?;
-        counts.reads += 1;
-        counts.bytes += n as u64;
     }
 }
 

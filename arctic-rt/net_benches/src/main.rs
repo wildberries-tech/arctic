@@ -121,7 +121,44 @@ fn execute<'a>(
         reports.push(service.stop()?);
     }
 
+    exclude_warmup(&mut reports)?;
     Ok(Value::Array(reports))
+}
+
+fn exclude_warmup(reports: &mut [Value]) -> Result<()> {
+    let (driver, services) = reports.split_first_mut().context("missing driver")?;
+
+    let Some(count) = driver["metrics"]["warmup_connections"].as_u64() else {
+        return Ok(());
+    };
+
+    if count == 0 {
+        return Ok(());
+    }
+
+    // Churn uses new connections for both phases. Only the driver knows the boundary.
+    for service in services {
+        let metrics = &mut service["metrics"];
+
+        for key in ["accepted", "resets"] {
+            if key == "resets" && metrics.get(key).is_none() {
+                continue;
+            }
+
+            let total = metrics[key]
+                .as_u64()
+                .with_context(|| format!("missing {key}"))?;
+
+            let measured = total
+                .checked_sub(count)
+                .with_context(|| format!("{key} below warmup count"))?;
+
+            metrics[format!("total_{key}")] = json!(total);
+            metrics[key] = json!(measured);
+        }
+    }
+
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -172,20 +209,18 @@ fn main() -> Result<()> {
         let path = dir.join(&file);
 
         let workload = match (plan.idle_ms, plan.feature) {
-            (Some(ms), _) => format!(
-                "{} idle connections for {ms} ms",
-                plan.driver.params["connections"]
-            ),
+            (Some(ms), _) => format!("idle for {ms} ms"),
             (_, Some(mode)) => format!("{} {} B", mode.name(), plan.payload_bytes),
             _ => format!("{:?} {} B", plan.profile, plan.payload_bytes),
         };
 
         eprintln!(
-            "{}/{} round {}/{repetitions} {:?} {workload} -> {}",
+            "{}/{} round {}/{repetitions} {:?} {workload} concurrency={} -> {}",
             step + 1,
             order.len(),
             round + 1,
             plan.runtime,
+            plan.concurrency,
             path.display()
         );
 
@@ -196,8 +231,10 @@ fn main() -> Result<()> {
             "started_unix_ms": started,
             "repetition": round + 1,
             "repetitions": repetitions,
+            "warmup_ms": config.warmup_ms(),
             "execution_order": step + 1,
-            "run": scenario,
+            "run": scenario.settings(plan.concurrency)?,
+            "concurrency": plan.concurrency,
             "run_number": plan.run + 1,
             "runtime": plan.runtime,
             "runtime_version": environment.runtime_version(plan.runtime),

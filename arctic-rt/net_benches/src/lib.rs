@@ -69,6 +69,8 @@ impl ProxyProfile {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Traffic {
+    #[serde(default)]
+    pub warmup_ms: u64,
     pub profile: ProxyProfile,
     pub slow_read_us: u64,
     pub chunks: u32,
@@ -112,6 +114,8 @@ pub struct UdpServer {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct UdpLoad {
+    #[serde(default)]
+    pub warmup_ms: u64,
     pub address: SocketAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<SocketAddr>,
@@ -123,12 +127,16 @@ pub struct UdpLoad {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IdleLoad {
+    #[serde(default)]
+    pub warmup_ms: u64,
     pub address: SocketAddr,
     pub connections: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ChurnLoad {
+    #[serde(default)]
+    pub warmup_ms: u64,
     pub address: SocketAddr,
     pub connections: usize,
     pub cycles_per_client: u32,
@@ -141,6 +149,8 @@ pub struct ChurnLoad {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EchoLoad {
+    #[serde(default)]
+    pub warmup_ms: u64,
     pub address: SocketAddr,
     pub connections: usize,
     pub requests_per_connection: u32,
@@ -184,6 +194,8 @@ impl Burst {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct UdpFlow {
+    #[serde(default)]
+    pub warmup_ms: u64,
     pub local: SocketAddr,
     pub peer: SocketAddr,
     pub payload_bytes: usize,
@@ -219,6 +231,8 @@ impl SendMode {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SendLoad {
+    #[serde(default)]
+    pub warmup_ms: u64,
     pub address: SocketAddr,
     pub connections: usize,
     pub bytes_per_connection: usize,

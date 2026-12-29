@@ -85,6 +85,7 @@ esac
 
     let mut config: toml::Table = toml::from_str(include_str!("../example.toml"))?;
     config["measurement"]["repetitions"] = 2.into();
+    config["measurement"]["warmup_ms"] = 5.into();
     config["machines"]["server"]["ip"] = "127.0.0.1".into();
     config["machines"]["loadgen"]["ip"] = "127.0.0.3".into();
     config["machines"]["upstream"]["ip"] = "127.0.0.2".into();
@@ -92,12 +93,14 @@ esac
     for name in ["tcp_echo", "tcp_streaming", "tcp_proxy"] {
         let scenario = &mut config["scenarios"][name];
         scenario["port"] = i64::from(port).into();
+        scenario["connections"] = 8.into();
         scenario["requests_per_connection"] = 10.into();
     }
 
     for name in ["tcp_connection_churn", "tcp_abrupt"] {
         let churn = &mut config["scenarios"][name];
         churn["port"] = i64::from(port).into();
+        churn["connections"] = 8.into();
         churn["cycles_per_client"] = 10.into();
     }
 
@@ -117,6 +120,7 @@ esac
     let udp_port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
     let udp = &mut config["scenarios"]["udp_echo"];
     udp["port"] = i64::from(udp_port).into();
+    udp["clients"] = 8.into();
     udp["requests_per_client"] = 10.into();
     udp["timeout_ms"] = 1000.into();
 
@@ -161,6 +165,7 @@ esac
     buffers["payload_bytes"] = vec![64, 1200].into();
 
     let mut fixed = buffers.clone();
+    fixed["connections"] = vec![2, 1].into();
     fixed["payload_bytes"] = vec![1200, 4096].into();
     config["scenarios"]["tcp_fixed_buffers"] = fixed;
 
@@ -252,8 +257,13 @@ esac
     assert!(html.contains("2/2 successful"));
     let stats: Value = serde_json::from_slice(&fs::read(reports.join("index.stats.json"))?)?;
     assert_eq!(stats[0]["successful"], 2);
+    assert_eq!(stats[0]["warmup_ms"], 5);
+    assert!(html.contains("Warm-up per run: 5 ms"));
     let second: Value = serde_json::from_slice(&fs::read(reports.join("001-r02.json"))?)?;
     assert_eq!(second["repetition"], 2);
+    assert_eq!(second["warmup_ms"], 5);
+    let blocks = second["reports"][0]["metrics"]["warmup_blocks"].as_u64();
+    assert!(blocks.is_some_and(|n| n > 0));
     assert_eq!(second["execution_order"], 14);
     let first: Value = serde_json::from_slice(&fs::read(reports.join("001.json"))?)?;
 
@@ -484,6 +494,13 @@ esac
         assert_eq!(roles[0]["metrics"]["completed_connections"], 80);
         assert_eq!(roles[1]["metrics"]["accepted"], 80);
         assert_eq!(roles[1]["metrics"]["resets"], 80);
+
+        let warmup = roles[0]["metrics"]["warmup_connections"]
+            .as_u64()
+            .context("missing warmup")?;
+
+        assert!(warmup > 0);
+        assert_eq!(roles[1]["metrics"]["total_resets"], 80 + warmup);
         assert!(html.contains(&file));
     }
 
@@ -501,6 +518,7 @@ esac
         assert_eq!(report["driver_parameters"]["payload_bytes"], size);
         assert_eq!(roles.len(), 2);
         assert_eq!(driver["sent"], 80);
+        assert!(driver["warmup_sent"].as_u64().is_some_and(|n| n > 0));
         assert_eq!(driver["replies"], 80);
         assert_eq!(driver["lost"], 0);
         assert_eq!(roles[1]["metrics"]["echoed"], 80);
@@ -537,6 +555,8 @@ esac
             assert!(roles[1]["metrics"]["socket"]["SO_RCVBUF"].is_number());
             assert_eq!(roles[1]["role"], destination);
             assert_eq!(roles[0]["metrics"]["sent"], 32);
+            let warmup = roles[0]["metrics"]["warmup_sent"].as_u64();
+            assert!(warmup.is_some_and(|n| n > 0));
             assert_eq!(roles[1]["metrics"]["received"], 32);
             assert_eq!(roles[1]["metrics"]["duplicates"], 0);
             assert_eq!(report["summary"]["loss_percent"], 0.);
@@ -570,14 +590,20 @@ esac
     assert!(!features.contains("Runtime · tokio"));
     assert!(features.contains("Runtime · arctic-rt"));
     assert_eq!(features.matches("send_zc relative to send").count(), 2);
-    assert_eq!(features.matches("<svg").count(), 44);
-    assert!(features.contains("226-r02.json"));
-    assert!(reports.join("io-uring.stats.json").is_file());
-    assert_eq!(features.matches("fixed relative to plain").count(), 2);
+    assert_eq!(features.matches("<svg").count(), 60);
+    assert!(features.contains("230-r02.json"));
+    assert!(features.contains("TCP fixed buffers · 4 KiB · concurrency 1"));
+    assert!(features.contains("TCP fixed buffers · 4 KiB · concurrency 2"));
+    assert_eq!(features.matches("fixed relative to plain").count(), 4);
+
+    let stats: Vec<Value> =
+        serde_json::from_slice(&fs::read(reports.join("io-uring.stats.json"))?)?;
+
+    assert_eq!(stats.len(), 20);
+    assert_eq!(stats[12]["concurrency"], 2);
+    assert_eq!(stats[16]["concurrency"], 1);
     assert!(!html.contains("TCP fixed buffers"));
-
     assert!(!features.contains("incremental relative to"));
-
     assert_eq!(features.matches("provided relative to plain").count(), 2);
     assert!(!html.contains("TCP receive buffers"));
 
@@ -588,6 +614,9 @@ esac
         assert!(!html.contains(&file));
         assert_eq!(report["runtime"], "arctic");
         assert_eq!(report["send_mode"], *mode);
+        let warmup = &report["reports"][0]["metrics"]["warmup_bytes"];
+        assert!(warmup.as_u64().is_some_and(|n| n > 0));
+        assert_eq!(report["reports"][1]["metrics"]["warmup_bytes"], *warmup);
         assert_eq!(report["reports"][0]["metrics"]["received_bytes"], 524288);
         assert_eq!(report["reports"][1]["metrics"]["sent_bytes"], 524288);
         assert!(report["summary"]["delivered_mib_per_s"].is_number());
@@ -610,18 +639,25 @@ esac
             assert_eq!(report["operation"], operation);
             assert_eq!(report["run"]["scenario"], scenario);
             assert!(server["submissions"].as_u64().is_some_and(|n| n > 0));
-            assert!(server["results"].as_u64().is_some_and(|n| n >= 64));
+
+            if scenario == "udp_recv_multi" {
+                assert_eq!(server["results"], 64);
+            } else {
+                assert!(server["results"].as_u64().is_some_and(|n| n >= 512));
+            }
         }
     }
 
     let comparisons = [
-        (219, 64, "provided"),
-        (221, 1200, "provided"),
-        (223, 1200, "fixed"),
-        (225, 4096, "fixed"),
+        (219, 64, "provided", 2u64),
+        (221, 1200, "provided", 2),
+        (223, 1200, "fixed", 2),
+        (225, 4096, "fixed", 2),
+        (227, 1200, "fixed", 1),
+        (229, 4096, "fixed", 1),
     ];
 
-    for (first, size, candidate) in comparisons {
+    for (first, size, candidate, level) in comparisons {
         for (i, mode) in ["plain", candidate].iter().enumerate() {
             let file = format!("{}.json", first + i);
             let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
@@ -634,15 +670,17 @@ esac
                 format!("tcp_{candidate}_buffers")
             );
 
-            assert_eq!(server["received_bytes"], 64 * size);
+            assert_eq!(report["concurrency"], level);
+            assert_eq!(report["run"]["connections"], level);
+            assert_eq!(server["received_bytes"], level * 32 * size);
             let reads = server["results"].as_u64().context("missing read count")?;
 
             let retries = server["buffer_exhaustions"]
                 .as_u64()
                 .context("missing retry count")?;
 
-            assert!(reads >= 64);
-            assert_eq!(server["submissions"], reads + retries + 2);
+            assert!(reads >= level * 32);
+            assert_eq!(server["submissions"], reads + retries + level);
         }
     }
 

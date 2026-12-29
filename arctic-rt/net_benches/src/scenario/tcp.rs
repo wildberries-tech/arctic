@@ -27,7 +27,8 @@ pub struct TcpEcho {
     #[serde(default = "enabled")]
     pub(super) enabled: bool,
     port: u16,
-    connections: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) connections: Vec<usize>,
     requests_per_connection: u32,
     #[serde(default = "runtimes")]
     runtimes: Vec<Runtime>,
@@ -42,7 +43,8 @@ pub struct TcpProxy {
     pub(super) enabled: bool,
     port: u16,
     upstream_port: u16,
-    connections: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) connections: Vec<usize>,
     requests_per_connection: u32,
     #[serde(default = "runtimes")]
     runtimes: Vec<Runtime>,
@@ -64,7 +66,8 @@ pub struct TcpHalfClose {
     #[serde(default = "enabled")]
     pub(super) enabled: bool,
     port: u16,
-    connections: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) connections: Vec<usize>,
     cycles_per_client: u32,
     request_bytes: usize,
     #[serde(deserialize_with = "sizes")]
@@ -83,7 +86,8 @@ pub struct TcpConnectionChurn {
     #[serde(default = "enabled")]
     pub(super) enabled: bool,
     port: u16,
-    connections: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) connections: Vec<usize>,
     cycles_per_client: u32,
     #[serde(default = "churn_payload")]
     payload_bytes: usize,
@@ -97,7 +101,8 @@ pub struct TcpIdle {
     #[serde(default = "enabled")]
     pub(super) enabled: bool,
     port: u16,
-    connections: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) connections: Vec<usize>,
     idle_ms: u64,
     #[serde(default = "runtimes")]
     runtimes: Vec<Runtime>,
@@ -108,25 +113,18 @@ impl Config {
         &'a self,
         run: usize,
         scenario: &Scenario,
+        connections: usize,
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
-        let (port, connections, iterations, runtimes) = match scenario {
-            Scenario::Echo(s) | Scenario::Streaming(s) => (
-                s.port,
-                s.connections,
-                s.requests_per_connection,
-                &s.runtimes,
-            ),
-            Scenario::Proxy(s) => (
-                s.port,
-                s.connections,
-                s.requests_per_connection,
-                &s.runtimes,
-            ),
-            Scenario::Idle(s) => (s.port, s.connections, 1, &s.runtimes),
-            Scenario::HalfClose(s) => (s.port, s.connections, s.cycles_per_client, &s.runtimes),
+        let (port, iterations, runtimes) = match scenario {
+            Scenario::Echo(s) | Scenario::Streaming(s) => {
+                (s.port, s.requests_per_connection, &s.runtimes)
+            }
+            Scenario::Proxy(s) => (s.port, s.requests_per_connection, &s.runtimes),
+            Scenario::Idle(s) => (s.port, 1, &s.runtimes),
+            Scenario::HalfClose(s) => (s.port, s.cycles_per_client, &s.runtimes),
             Scenario::ConnectionChurn(s) | Scenario::Abrupt(s) => {
-                (s.port, s.connections, s.cycles_per_client, &s.runtimes)
+                (s.port, s.cycles_per_client, &s.runtimes)
             }
             _ => anyhow::bail!("unexpected scenario in TCP runtime planner"),
         };
@@ -204,6 +202,7 @@ impl Config {
                         (
                             "tcp-idle-loadgen",
                             json!(IdleLoad {
+                                warmup_ms: self.warmup_ms(),
                                 address,
                                 connections
                             }),
@@ -215,6 +214,7 @@ impl Config {
                         };
 
                         let load = ChurnLoad {
+                            warmup_ms: self.warmup_ms(),
                             address,
                             connections,
                             payload_bytes: size,
@@ -226,6 +226,7 @@ impl Config {
                         ("tcp-churn-loadgen", json!(load))
                     } else {
                         let load = EchoLoad {
+                            warmup_ms: self.warmup_ms(),
                             address,
                             connections,
                             payload_bytes: size,
@@ -238,6 +239,7 @@ impl Config {
                     };
 
                     plans.push(Plan {
+                        concurrency: connections,
                         feature: None,
                         run,
                         runtime,
@@ -341,6 +343,7 @@ impl Config {
                     };
 
                     let traffic = Traffic {
+                        warmup_ms: self.warmup_ms(),
                         profile,
                         slow_read_us: proxy.slow_read_us,
                         chunks,

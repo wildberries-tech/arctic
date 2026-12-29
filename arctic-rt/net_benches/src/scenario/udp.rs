@@ -13,7 +13,8 @@ pub struct UdpEcho {
     #[serde(default = "enabled")]
     pub(super) enabled: bool,
     port: u16,
-    clients: usize,
+    #[serde(deserialize_with = "sizes")]
+    pub(super) clients: Vec<usize>,
     requests_per_client: u32,
     timeout_ms: u64,
     #[serde(deserialize_with = "sizes")]
@@ -119,6 +120,7 @@ impl Config {
 
             for &runtime in &spec.runtimes {
                 let flow = UdpFlow {
+                    warmup_ms: self.warmup_ms(),
                     local: server,
                     peer: loadgen,
                     is_sender: is_send,
@@ -154,6 +156,7 @@ impl Config {
                 };
 
                 plans.push(Plan {
+                    concurrency: 1,
                     feature: None,
                     run,
                     runtime,
@@ -174,6 +177,7 @@ impl Config {
         &'a self,
         run: usize,
         spec: &UdpEcho,
+        clients: usize,
         plans: &mut Vec<Plan<'a>>,
     ) -> Result<()> {
         let server = &self.machines.server;
@@ -181,10 +185,7 @@ impl Config {
         validate_list(&spec.runtimes, "runtime")?;
         validate_list(&spec.payload_bytes, "UDP payload size")?;
 
-        ensure!(
-            (1..=1024).contains(&spec.clients),
-            "clients must be 1..=1024"
-        );
+        ensure!((1..=1024).contains(&clients), "clients must be 1..=1024");
 
         ensure!(
             spec.requests_per_client > 0,
@@ -203,9 +204,10 @@ impl Config {
             );
 
             let load = UdpLoad {
+                warmup_ms: self.warmup_ms(),
                 address,
                 local: None,
-                clients: spec.clients,
+                clients,
                 requests_per_client: spec.requests_per_client,
                 timeout_ms: spec.timeout_ms,
                 payload_bytes,
@@ -219,6 +221,7 @@ impl Config {
                 };
 
                 plans.push(Plan {
+                    concurrency: clients,
                     feature: None,
                     run,
                     runtime,

@@ -5,7 +5,9 @@ use std::thread::{self, Builder};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
-use net_benches::traffic::{TIMEOUT, configure, run_loadgen, wait_for_start};
+use net_benches::traffic::{
+    TCP_WARMUP, TCP_WARMUP_END, TIMEOUT, configure, run_loadgen, wait_for_start,
+};
 use net_benches::{EchoLoad, sockets};
 use serde_json::{Value, json};
 
@@ -51,6 +53,47 @@ fn rtt_percentiles_us(samples: &mut [Duration]) -> Result<[f64; 4]> {
     Ok(percentiles)
 }
 
+fn warmup(
+    load: &EchoLoad,
+    mut stream: &TcpStream,
+    request: &mut [u8],
+    reply: &mut [u8],
+) -> Result<u64> {
+    if let Some(traffic) = load.traffic {
+        return traffic.warmup_client(stream);
+    }
+
+    let duration = Duration::from_millis(load.warmup_ms);
+    let start = Instant::now();
+    let mut blocks = 0;
+    request.fill(TCP_WARMUP);
+
+    loop {
+        if !load.streaming_echo {
+            stream.write_all(request)?;
+        }
+
+        stream.read_exact(reply)?;
+
+        if load.streaming_echo && reply.first() == Some(&TCP_WARMUP_END) {
+            ensure!(
+                reply.iter().all(|&b| b == TCP_WARMUP_END),
+                "invalid warmup marker"
+            );
+            break;
+        }
+
+        ensure!(reply == request, "invalid warmup echo");
+        blocks += 1;
+
+        if !load.streaming_echo && start.elapsed() >= duration {
+            break;
+        }
+    }
+
+    Ok(blocks)
+}
+
 fn run(load: EchoLoad) -> Result<Value> {
     ensure!(load.payload_bytes > 0, "empty payload");
     let proxy_stream = load.traffic.filter(|t| t.profile.is_streaming());
@@ -83,11 +126,14 @@ fn run(load: EchoLoad) -> Result<Value> {
         .first()
         .map(|s| sockets::client(s, libc::IPPROTO_TCP));
 
-    let (ready, waiting) = mpsc::channel();
+    let load = &load;
+    let mut warmup_blocks = 0u64;
     let mut total = Duration::ZERO;
     let mut max = Duration::ZERO;
 
     let elapsed = thread::scope(|scope| -> Result<Duration> {
+        let (ready, waiting) = mpsc::channel();
+        let (warm_ready, warm_waiting) = mpsc::channel();
         let mut workers = Vec::with_capacity(load.connections);
         let mut chunks = samples.chunks_mut(requests.max(1));
 
@@ -95,9 +141,33 @@ fn run(load: EchoLoad) -> Result<Value> {
             if load.streaming_echo {
                 let mut writer = stream.try_clone()?;
                 let ready = ready.clone();
+                let warm_ready = warm_ready.clone();
 
                 let sender = Builder::new().spawn_scoped(scope, move || -> Result<_> {
                     let mut chunk = vec![id as u8; load.payload_bytes];
+
+                    if load.warmup_ms > 0 {
+                        wait_for_start(warm_ready)?;
+                        chunk.fill(TCP_WARMUP);
+                        let duration = Duration::from_millis(load.warmup_ms);
+                        let start = Instant::now();
+
+                        loop {
+                            writer.write_all(&chunk)?;
+
+                            if start.elapsed() >= duration {
+                                break;
+                            }
+                        }
+
+                        // Drain the entire stream before releasing the measurement barrier.
+                        chunk.fill(TCP_WARMUP_END);
+                        writer.write_all(&chunk)?;
+                        chunk.fill(id as u8);
+                    } else {
+                        drop(warm_ready);
+                    }
+
                     wait_for_start(ready)?;
 
                     for seq in 0..load.requests_per_connection {
@@ -106,13 +176,14 @@ fn run(load: EchoLoad) -> Result<Value> {
                     }
 
                     writer.shutdown(Shutdown::Write)?;
-                    Ok((Duration::ZERO, Duration::ZERO, Instant::now()))
+                    Ok((Duration::ZERO, Duration::ZERO, Instant::now(), 0))
                 })?;
 
                 workers.push(sender);
             }
 
             let ready = ready.clone();
+            let warm_ready = warm_ready.clone();
             let rtts = chunks.next().unwrap_or_default();
 
             let worker = Builder::new().spawn_scoped(scope, move || -> Result<_> {
@@ -126,6 +197,17 @@ fn run(load: EchoLoad) -> Result<Value> {
                 let mut reply = vec![0; size];
                 let mut total = Duration::ZERO;
                 let mut max = Duration::ZERO;
+
+                let blocks = if load.warmup_ms > 0 {
+                    wait_for_start(warm_ready)?;
+                    let blocks = warmup(load, &stream, &mut request, &mut reply)?;
+                    request.fill(id as u8);
+                    blocks
+                } else {
+                    drop(warm_ready);
+                    0
+                };
+
                 wait_for_start(ready)?;
 
                 if load.streaming_echo {
@@ -139,12 +221,12 @@ fn run(load: EchoLoad) -> Result<Value> {
                     }
 
                     ensure!(stream.read(&mut [0])? == 0, "trailing stream data");
-                    return Ok((total, max, Instant::now()));
+                    return Ok((total, max, Instant::now(), blocks));
                 }
 
                 if let Some(traffic) = proxy_stream {
                     traffic.client(&stream)?;
-                    return Ok((total, max, Instant::now()));
+                    return Ok((total, max, Instant::now(), blocks));
                 }
 
                 for (seq, sample) in rtts.iter_mut().enumerate() {
@@ -171,16 +253,23 @@ fn run(load: EchoLoad) -> Result<Value> {
                     ensure!(stream.read(&mut [0])? == 0, "trailing proxy data");
                 }
 
-                Ok((total, max, finished))
+                Ok((total, max, finished, blocks))
             })?;
 
             workers.push(worker);
         }
 
         drop(ready);
+        drop(warm_ready);
+        let warm_starts: Vec<_> = warm_waiting.into_iter().collect();
+
+        for start in warm_starts {
+            start.send(())?;
+        }
 
         // If a thread fails to start, closing the channel unblocks the waiting threads.
         let starts: Vec<_> = waiting.into_iter().collect();
+        ensure!(starts.len() == workers.len(), "TCP warmup failed");
         let before = Instant::now();
 
         for start in starts {
@@ -191,7 +280,8 @@ fn run(load: EchoLoad) -> Result<Value> {
 
         for worker in workers {
             let result = worker.join().map_err(|_| anyhow!("load thread panicked"))?;
-            let (sum, peak, finished) = result?;
+            let (sum, peak, finished, blocks) = result?;
+            warmup_blocks += blocks;
             total += sum;
             max = max.max(peak);
             end = end.max(finished);
@@ -213,6 +303,7 @@ fn run(load: EchoLoad) -> Result<Value> {
         return Ok(json!({
             "elapsed_s": seconds,
             "socket": socket,
+            "warmup_blocks": warmup_blocks,
             "uploaded_bytes": uploaded,
             "downloaded_bytes": downloaded,
             "upload_bytes_per_s": uploaded as f64 / seconds,
@@ -224,6 +315,7 @@ fn run(load: EchoLoad) -> Result<Value> {
 
     Ok(json!({
         "socket": socket,
+        "warmup_blocks": warmup_blocks,
         "requests": count,
         "elapsed_s": seconds,
         "requests_per_s": count as f64 / seconds,
@@ -287,6 +379,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
 
         let load = EchoLoad {
+            warmup_ms: 0,
             address: listener.local_addr()?,
             connections: 1,
             requests_per_connection: 1,
@@ -319,6 +412,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
 
         let load = EchoLoad {
+            warmup_ms: 0,
             address: listener.local_addr()?,
             connections: 1,
             requests_per_connection: 16,
