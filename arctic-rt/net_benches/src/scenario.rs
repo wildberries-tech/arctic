@@ -276,6 +276,12 @@ pub struct Plan<'a> {
     pub driver: Worker<'a>,
 }
 
+impl<'a> Plan<'a> {
+    pub fn workers(&self) -> impl Iterator<Item = &Worker<'a>> {
+        std::iter::once(&self.driver).chain(&self.services)
+    }
+}
+
 fn validate_list<T: PartialEq>(values: &[T], name: &str) -> Result<()> {
     ensure!(!values.is_empty(), "empty {name}");
 

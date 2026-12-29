@@ -1,0 +1,7 @@
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = [
+    "-C", "link-arg=--target=x86_64-unknown-linux-gnu",
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "link-arg=--sysroot=target/sysroot/bookworm-amd64",
+]

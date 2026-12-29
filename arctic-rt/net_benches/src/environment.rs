@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use anyhow::Result;
 use net_benches::{ARCTIC_BACKLOG, Runtime, SOCKET_TIMEOUT_SECS, TCP_BUFFER_BYTES};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::remote::Session;
+use crate::remote::Deployment;
 use crate::scenario::{Config, Plan, Role, Scenario, Worker};
 
 pub const PROBE: &str = "bench-info";
@@ -29,20 +28,23 @@ pub struct Environment {
     machines: BTreeMap<Role, Snapshot>,
 }
 
-fn workers<'a>(plan: &'a Plan<'_>) -> impl Iterator<Item = &'a Worker<'a>> {
-    std::iter::once(&plan.driver).chain(&plan.services)
-}
-
-fn probe(worker: Worker<'_>, binary: &Path) -> Result<Snapshot> {
-    let mut report = Session::start(&worker, binary)?.finish()?;
+fn probe<'a>(worker: Worker<'a>, deployment: &mut Deployment<'a>) -> Result<Snapshot> {
+    let mut report = deployment.start(&worker)?.finish()?;
     Ok(serde_json::from_value(report["metrics"].take())?)
 }
 
 impl Environment {
-    pub fn collect(plans: &[Plan<'_>], config: &Config, binary: &Path, timestamp_ms: u128) -> Self {
+    pub fn collect<'a>(
+        plans: &[Plan<'a>],
+        config: &Config,
+        deployment: &mut Deployment<'a>,
+        timestamp_ms: u128,
+    ) -> Self {
         let mut machines = BTreeMap::new();
 
-        for worker in plans.iter().flat_map(workers) {
+        let workers = plans.iter().flat_map(Plan::workers);
+
+        for worker in workers {
             machines.insert(worker.role, worker.machine);
         }
 
@@ -67,7 +69,7 @@ impl Environment {
                 params: json!({"local": machine.ip, "peers": peers}),
             };
 
-            let mut snapshot = probe(worker, binary).unwrap_or_else(|error| {
+            let mut snapshot = probe(worker, deployment).unwrap_or_else(|error| {
                 eprintln!("{role:?} environment unavailable: {error:#}");
                 let mut snapshot = Snapshot::default();
                 snapshot.system.insert("Probe".into(), "unavailable".into());
@@ -86,7 +88,7 @@ impl Environment {
 
             let mut scenarios = plans
                 .iter()
-                .filter(|plan| workers(plan).any(|w| w.role == role))
+                .filter(|plan| plan.workers().any(|w| w.role == role))
                 .map(|plan| &config.runs[plan.run]);
 
             if !scenarios.clone().any(Scenario::is_udp) {
@@ -146,7 +148,7 @@ impl Environment {
     pub fn measurement(&self, plan: &Plan<'_>, scenario: &Scenario) -> Value {
         let mut machines = BTreeMap::new();
 
-        for worker in workers(plan) {
+        for worker in plan.workers() {
             let Some(machine) = self.machines.get(&worker.role) else {
                 continue;
             };

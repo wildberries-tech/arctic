@@ -14,17 +14,15 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use crate::environment::{Environment, PROBE};
-use crate::remote::Session;
+use crate::remote::Deployment;
 use crate::report::{Measurement, Metrics};
-use crate::scenario::{Config, Feature, Plan, Scenario, Worker};
+use crate::scenario::{Config, Feature, Plan, Scenario};
 
 fn build(plans: &[Plan<'_>]) -> Result<BTreeMap<String, PathBuf>> {
     let mut binaries = BTreeSet::from([PROBE]);
 
-    for plan in plans {
-        binaries.insert(plan.driver.binary);
-        binaries.extend(plan.services.iter().map(|service| service.binary));
-    }
+    let workers = plans.iter().flat_map(Plan::workers);
+    binaries.extend(workers.map(|worker| worker.binary));
 
     let mut cargo = Command::new("cargo");
 
@@ -59,23 +57,15 @@ fn build(plans: &[Plan<'_>]) -> Result<BTreeMap<String, PathBuf>> {
     Ok(paths)
 }
 
-fn execute(
-    plan: &Plan<'_>,
+fn execute<'a>(
+    plan: &Plan<'a>,
     scenario: &Scenario,
-    paths: &BTreeMap<String, PathBuf>,
+    deployment: &mut Deployment<'a>,
 ) -> Result<Value> {
-    let start = |worker: &Worker<'_>| {
-        let path = paths
-            .get(worker.binary)
-            .with_context(|| format!("no artifact for {}", worker.binary))?;
-
-        Session::start(worker, path)
-    };
-
     let mut services = Vec::new();
 
     for worker in &plan.services {
-        let mut service = start(worker)?;
+        let mut service = deployment.start(worker)?;
 
         service
             .ready()
@@ -84,7 +74,7 @@ fn execute(
         services.push(service);
     }
 
-    let mut driver = start(&plan.driver)?;
+    let mut driver = deployment.start(&plan.driver)?;
 
     if let Some(idle_ms) = plan.idle_ms {
         let server = services.last_mut().context("missing idle server")?;
@@ -150,12 +140,12 @@ fn main() -> Result<()> {
     let config: Config = toml::from_str(&fs::read_to_string(file)?)?;
     let plans = config.plans()?;
     let paths = build(&plans)?;
+    let mut deployment = Deployment::prepare(&plans, &paths)?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let dir = root.join(timestamp.to_string());
     fs::create_dir_all(&dir)?;
 
-    let probe = paths.get(PROBE).context("missing bench-info artifact")?;
-    let environment = Environment::collect(&plans, &config, probe, timestamp);
+    let environment = Environment::collect(&plans, &config, &mut deployment, timestamp);
     let mut measurements = Vec::with_capacity(plans.len());
     let mut failures = 0;
 
@@ -202,7 +192,7 @@ fn main() -> Result<()> {
             }
         }
 
-        let result = execute(plan, scenario, &paths)
+        let result = execute(plan, scenario, &mut deployment)
             .and_then(|reports| {
                 report["reports"] = reports;
 
@@ -253,6 +243,7 @@ fn main() -> Result<()> {
         });
     }
 
+    drop(deployment);
     report::write(&dir, &config, &plans, &measurements, &environment)?;
     ensure!(failures == 0, "{failures} measurements failed");
     Ok(())

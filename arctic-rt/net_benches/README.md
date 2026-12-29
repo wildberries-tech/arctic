@@ -22,10 +22,47 @@ to numbered JSON files. The runner also prints each JSON report to stdout. Build
 go to stderr. Failed measurements appear as errors, not zeroes. The runner finishes the remaining
 measurements and writes the HTML report before returning a nonzero exit status.
 
+## Cross-compiling on ARM64 Linux
+
+The controller runs natively. Only the workers target x86-64 Linux. To build them locally with
+Clang and LLD, run these commands from `arctic-rt/net_benches` on the controller. Preparation
+uses `curl`, `sha256sum`, `ar`, `tar` and `xz`. No root access or cross-GCC installation is needed.
+
+```sh
+rustup target add x86_64-unknown-linux-gnu
+cargo run --bin prepare-sysroot
+mkdir -p .cargo
+cp -n cross.toml .cargo/config.toml
+```
+
+If `.cargo/config.toml` already exists, `cp -n` leaves it untouched. Merge the target section
+from `cross.toml` manually, replacing any previous x86-64 linker setting. Do not set a global
+`build.target`. The local configuration also applies to Cargo invoked by the orchestrator.
+
+The helper downloads four pinned Debian Bookworm amd64 packages from `deb.debian.org`, verifies
+each SHA-256 digest and extracts the glibc 2.36 and GCC 12 link inputs under
+`target/sysroot/bookworm-amd64`. It does not install packages or run package scripts. Subsequent
+runs reuse this directory. After `cargo clean`, rerun `cargo run --bin prepare-sysroot`.
+The servers use their own glibc and `libgcc_s.so.1` at runtime. Use glibc 2.36 or newer for a
+matching or newer baseline.
+
+To check the build without contacting any test machine, then run the suite normally:
+
+```sh
+cargo build --release --features workers --target x86_64-unknown-linux-gnu --bin tcp-echo-server
+cargo run -- bench.toml
+```
+
 ## Report context
 
-Before traffic starts, the runner deploys `bench-info` once per participating role over the same
-SSH transport. No Rust installation or additional host utilities are required. The HTML environment
+Before traffic starts, the runner uploads `bench-info` and the selected workers once per SSH
+destination (host alias, port and identity file). Roles with identical SSH settings share one
+private directory under `/tmp`. A dedicated SSH session keeps it alive for the suite. Closing
+that session triggers cleanup, including on early returns. A failed upload stops the suite before
+measurements begin. Each measurement starts fresh worker processes without uploading binaries again.
+
+The runner executes `bench-info` once per participating role. No Rust installation or additional
+host utilities are required. The HTML environment
 panel compares machines and Linux kernel settings side by side. Each workload has a separate
 socket panel. Each numbered JSON file includes `context` with the worker build, only the roles
 in that measurement, their data-plane parameters, common and protocol-specific sysctls and the
@@ -76,10 +113,10 @@ only when the proxy scenario is enabled. The section name assigns the role.
   At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
   churn, half-close, idle, abrupt connections, UDP echo, UDP send, UDP receive and UDP burst in
   that order, producing 210 measurements in one report. The runner validates the configuration before building.
-- Remote hosts need a POSIX-compatible login shell, standard Linux utilities
-  (`mktemp`, `head`, `wc`, `chmod`, `rm`) and executable `/tmp`. Enable `io_uring` on the server
-  for Arctic, Tokio Uring, Monoio, Glommio and Compio. Ensure file descriptor and thread limits
-  allow the selected concurrency.
+- Remote hosts need `sh` on `PATH`, standard Linux utilities (`mktemp`, `head`, `wc`, `chmod`, `rm`)
+  and executable `/tmp`. SSH invokes `sh` explicitly, so the login shell can be Fish.
+  Enable `io_uring` on the server for Arctic, Tokio Uring, Monoio, Glommio and Compio.
+  Ensure file descriptor and thread limits allow the selected concurrency.
 
 ## Arctic io_uring features · send vs send_zc
 

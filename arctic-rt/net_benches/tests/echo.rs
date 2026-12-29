@@ -2,13 +2,30 @@
 
 #![cfg(feature = "workers")]
 
+use std::collections::BTreeSet;
 use std::fs::{self, Permissions};
 use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
+
+fn check_cleanup(uploads: &str) -> Result<usize> {
+    let mut directories = BTreeSet::new();
+
+    for file in uploads.lines() {
+        let directory = Path::new(file)
+            .parent()
+            .context("missing deployment path")?;
+
+        assert!(!directory.exists(), "leaked {}", directory.display());
+        directories.insert(directory);
+    }
+
+    Ok(directories.len())
+}
 
 #[test]
 fn loopback_run() -> Result<()> {
@@ -36,10 +53,22 @@ printf '{"target":{"name":"tcp-buffer-server"},"executable":"%s"}\n' "$BUFFERS"
 "#,
         ),
         (
+            "chmod",
+            r#"#!/bin/sh
+printf '%s/%s\n' "$PWD" "$2" >> "$UPLOADS"
+if [ "$2" = "$FAIL_UPLOAD" ]; then exit 1; fi
+exec /bin/chmod "$@"
+"#,
+        ),
+        (
             "ssh",
             r#"#!/bin/sh
 while [ "$#" -gt 1 ]; do shift; done
-exec sh -c "$1"
+# Do not let the test shell mask a dependency on a POSIX login shell.
+case "$1" in
+    'sh -c '*) exec sh -c "$1" ;;
+    *) exit 1 ;;
+esac
 "#,
         ),
     ];
@@ -134,9 +163,13 @@ exec sh -c "$1"
     fixed["payload_bytes"] = vec![1200, 4096].into();
     config["scenarios"]["tcp_fixed_buffers"] = fixed;
 
-    fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
+    let mut shared = config.clone();
+    shared["machines"]["upstream"]["ssh"] = config["machines"]["loadgen"]["ssh"].clone();
+    fs::write(dir.join("test.toml"), toml::to_string(&shared)?)?;
 
-    let output = Command::new(env!("CARGO_BIN_EXE_net-benches"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_net-benches"));
+
+    command
         .current_dir(&dir)
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
         .env("SERVER", env!("CARGO_BIN_EXE_tcp-echo-server"))
@@ -153,11 +186,38 @@ exec sh -c "$1"
         .env("SEND_LOADGEN", env!("CARGO_BIN_EXE_tcp-send-loadgen"))
         .env("MULTI", env!("CARGO_BIN_EXE_multishot-server"))
         .env("BUFFERS", env!("CARGO_BIN_EXE_tcp-buffer-server"))
-        .args(["test.toml", "reports"])
+        .args(["test.toml", "reports"]);
+
+    let failed = command
+        .env("UPLOADS", dir.join("failed-uploads"))
+        .env("FAIL_UPLOAD", "tcp-echo-server")
+        .output()?;
+
+    assert!(!failed.status.success());
+    assert!(!dir.join("reports").exists());
+    let failed_uploads = fs::read_to_string(dir.join("failed-uploads"))?;
+    assert!(failed_uploads.contains("/tcp-echo-server"));
+    assert!(failed_uploads.contains("/tcp-upstream"));
+    assert_eq!(failed_uploads.matches("/bench-info\n").count(), 2);
+    let directories = check_cleanup(&failed_uploads)?;
+    assert_eq!(directories, 2);
+
+    fs::write(dir.join("test.toml"), toml::to_string(&config)?)?;
+
+    let output = command
+        .env("UPLOADS", dir.join("uploads"))
+        .env_remove("FAIL_UPLOAD")
         .output()?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
+
+    let uploads = fs::read_to_string(dir.join("uploads"))?;
+    let directories = check_cleanup(&uploads)?;
+    assert_eq!(directories, 3);
+    assert_eq!(uploads.lines().count(), 16);
+    assert_eq!(uploads.matches("/bench-info\n").count(), 3);
+    assert_eq!(uploads.matches("/tcp-echo-server\n").count(), 1);
 
     let reports = fs::read_dir(dir.join("reports"))?
         .next()
