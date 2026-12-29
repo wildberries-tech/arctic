@@ -29,7 +29,7 @@ pub struct Environment {
 }
 
 fn probe<'a>(worker: Worker<'a>, deployment: &mut Deployment<'a>) -> Result<Snapshot> {
-    let mut report = deployment.start(&worker)?.finish()?;
+    let mut report = deployment.retry(|deployment, _| deployment.start(&worker)?.finish())?;
     Ok(serde_json::from_value(report["metrics"].take())?)
 }
 

@@ -112,9 +112,17 @@ cargo run -- bench.toml
 
 Before traffic starts, the runner uploads `bench-info` and the selected workers once per SSH
 destination (host alias, port and identity file). Roles with identical SSH settings share one
-private directory under `/tmp`. A dedicated SSH session keeps it alive for the suite. Closing
-that session triggers cleanup, including on early returns. A failed upload stops the suite before
-measurements begin. Each measurement starts fresh worker processes without uploading binaries again.
+private directory under `/tmp` and one OpenSSH ControlMaster connection. The upload session
+keeps the directory alive and removes it on exit. Probes and fresh worker processes use separate
+channels over the same connection. Allow one session for the upload plus one per concurrent role
+in the SSH server's `MaxSessions` setting.
+
+If the master exits, the runner reconnects and uploads the binaries for that destination again.
+On SSH transport failure it retries the interrupted operation after 1, 2 and 4 seconds. An interrupted
+measurement restarts from warm-up with fresh workers and counts as one repetition. Its JSON records
+`ssh_retries`. After exhausting retries, the runner marks that measurement failed and continues.
+Unreachable hosts at startup are retried when needed. Worker errors are not retried and non-SSH
+errors during initial deployment still stop the suite.
 
 The runner executes `bench-info` once per participating role. No Rust installation or additional
 host utilities are required. The HTML environment

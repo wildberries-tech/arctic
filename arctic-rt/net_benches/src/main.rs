@@ -177,7 +177,7 @@ fn main() -> Result<()> {
     let config: Config = toml::from_str(&fs::read_to_string(file)?)?;
     let mut plans = config.plans()?;
     let paths = build(&plans)?;
-    let mut deployment = Deployment::prepare(&plans, &paths)?;
+    let mut deployment = Deployment::prepare(&plans, paths)?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let dir = root.join(timestamp.to_string());
     fs::create_dir_all(&dir)?;
@@ -262,7 +262,18 @@ fn main() -> Result<()> {
             }
         }
 
-        let result = execute(plan, scenario, &mut deployment)
+        let result = deployment.retry(|deployment, retry| {
+            if retry > 0 && scenario.udp_flow().is_some() {
+                plan.advance_udp_tag()?;
+                report["context"] = environment.measurement(plan, scenario);
+                report["driver_parameters"] = plan.driver.params.clone();
+            }
+
+            report["ssh_retries"] = retry.into();
+            execute(plan, scenario, deployment)
+        });
+
+        let result = result
             .and_then(|reports| {
                 report["reports"] = reports;
 

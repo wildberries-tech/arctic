@@ -77,7 +77,6 @@ runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "sm
 enabled = true
 port = 9000
 upstream_port = 9001
-upstream_threads = 4
 connections = [1, 8, 32, 128]
 requests_per_connection = 1024
 slow_read_us = 1000

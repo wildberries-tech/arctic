@@ -63,7 +63,28 @@ exec /bin/chmod "$@"
         (
             "ssh",
             r#"#!/bin/sh
-while [ "$#" -gt 1 ]; do shift; done
+test "$1" = -S || exit 1
+socket=$2
+mode=$3
+while [ "$#" -gt 2 ]; do shift; done
+case "$mode" in
+    -oControlMaster=yes) echo "$1" > "$socket" || exit 1 ;;
+    -oControlMaster=no) grep -Fxq -- "$1" "$socket" || exit 1 ;;
+    *) exit 1 ;;
+esac
+shift
+# Drop one channel while the server is already running.
+case "$1" in
+    */tcp-echo-loadgen\ *)
+        if [ -n "$OUTAGE" ]; then
+            for attempt in 1 2 3 4; do
+                if mkdir "$PWD/down-$attempt" 2>/dev/null; then exit 255; fi
+            done
+            if mkdir "$PWD/worker-error" 2>/dev/null; then exit 1; fi
+        elif mkdir "$PWD/disconnected" 2>/dev/null; then
+            exit 255
+        fi ;;
+esac
 # Do not let the test shell mask a dependency on a POSIX login shell.
 case "$1" in
     'sh -c '*) exec sh -c "$1" ;;
@@ -229,9 +250,10 @@ esac
 
     let uploads = fs::read_to_string(dir.join("uploads"))?;
     let directories = check_cleanup(&uploads)?;
-    assert_eq!(directories, 3);
-    assert_eq!(uploads.lines().count(), 16);
-    assert_eq!(uploads.matches("/bench-info\n").count(), 3);
+    assert_eq!(directories, 4);
+    assert_eq!(uploads.matches("/bench-info\n").count(), 4);
+    assert_eq!(uploads.matches("/tcp-echo-loadgen\n").count(), 2);
+    assert_eq!(uploads.matches("/tcp-upstream\n").count(), 1);
     assert_eq!(uploads.matches("/tcp-echo-server\n").count(), 1);
 
     let reports = fs::read_dir(dir.join("reports"))?
@@ -277,6 +299,8 @@ esac
     assert!(blocks.is_some_and(|n| n > 0));
     assert_eq!(second["execution_order"], 14);
     let first: Value = serde_json::from_slice(&fs::read(reports.join("001.json"))?)?;
+    assert_eq!(first["ssh_retries"], 1);
+    assert_eq!(second["ssh_retries"], 0);
 
     let rate = |v: &Value| {
         v["reports"][0]["metrics"]["requests_per_s"]
@@ -716,6 +740,41 @@ esac
         }
     }
 
+    // Exhaust the transport retries, then fail a worker normally, then recover.
+    fs::rename(dir.join("reports"), dir.join("complete"))?;
+    let mut short = config.clone();
+    short["measurement"]["repetitions"] = 3.into();
+    let mut echo = config["scenarios"]["tcp_echo"].clone();
+    echo["runtimes"] = vec!["tokio"].into();
+    echo["payload_bytes"] = 4096.into();
+    short["scenarios"] = toml::Table::from_iter([("tcp_echo".to_owned(), echo)]).into();
+    fs::write(dir.join("test.toml"), toml::to_string(&short)?)?;
+
+    let output = command.env("OUTAGE", "1").output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("2 measurements failed"), "{stderr}");
+
+    let reports = fs::read_dir(dir.join("reports"))?
+        .next()
+        .context("missing outage report")??
+        .path();
+
+    let read = |name: &str| -> Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(reports.join(name))?)?)
+    };
+
+    let exhausted = read("001.json")?;
+    let worker_error = read("001-r02.json")?;
+    let recovered = read("001-r03.json")?;
+    assert_eq!(exhausted["ssh_retries"], 3);
+    assert!(exhausted["error"].is_string());
+    assert_eq!(worker_error["ssh_retries"], 0);
+    assert!(worker_error["error"].is_string());
+    assert_eq!(recovered["ssh_retries"], 0);
+    assert!(recovered["reports"].is_array());
+    assert!(reports.join("index.html").is_file());
+    check_cleanup(&fs::read_to_string(dir.join("uploads"))?)?;
     fs::remove_dir_all(dir)?;
     Ok(())
 }
