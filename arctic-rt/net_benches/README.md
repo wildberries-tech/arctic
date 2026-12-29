@@ -22,6 +22,33 @@ to numbered JSON files. The runner also prints each JSON report to stdout. Build
 go to stderr. Failed measurements appear as errors, not zeroes. The runner finishes the remaining
 measurements and writes the HTML report before returning a nonzero exit status.
 
+## Repetitions and statistics
+
+```toml
+[measurement]
+repetitions = 5
+```
+
+Set `repetitions` to 1–100 for both report types. Omitting it keeps a single run. For each
+scenario, payload and profile the runner executes every runtime or operation once per round.
+The first round follows the configured order. Later rounds rotate the starting position by one,
+so a pair runs A/B, B/A, A/B and so on. Each attempt starts fresh processes and connections.
+There is no discarded warm-up round. Repetitions multiply the total work and SSH launches.
+
+`001.json` is the first attempt of the first variant. `001-r02.json` is its second attempt.
+`execution_order` records the actual start order across all variants. The HTML links to every
+attempt and to `index.stats.json` or `io-uring.stats.json`. Each bar shows the median of a metric
+across successful attempts. Whiskers and table intervals show Q1–Q3, linearly interpolated at
+25% and 75% of the sorted sample's index range. These are not confidence intervals. Failed
+attempts are listed separately and never treated as zero. Only complete series contribute to
+summary scores and pairwise percentage changes. A failed attempt still makes the suite exit nonzero.
+
+TCP request/response runs measure P50, P95, P99 and P99.9 RTT using nearest ranks over all
+requests across connections. Each percentile is calculated per attempt before taking its median
+across repetitions. The load generator reserves up to 256 MiB for samples before timing and sorts
+them afterwards. The TCP request/response score uses a weighted geometric mean of relative
+requests/s (50%), P50 RTT (20%) and P99 RTT (30%). Other scores use equal weights.
+
 ## Cross-compiling on ARM64 Linux
 
 The controller runs natively. Only the workers target x86-64 Linux. To build them locally with
@@ -112,7 +139,7 @@ only when the proxy scenario is enabled. The section name assigns the role.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
   At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
   churn, half-close, idle, abrupt connections, UDP echo, UDP send, UDP receive and UDP burst in
-  that order, producing 210 measurements in one report. The runner validates the configuration before building.
+  that order, producing 210 variants and 1,050 measurements with five repetitions. The runner validates the configuration before building.
 - Remote hosts need `sh` on `PATH`, standard Linux utilities (`mktemp`, `head`, `wc`, `chmod`, `rm`)
   and executable `/tmp`. SSH invokes `sh` explicitly, so the login shell can be Fish.
   Enable `io_uring` on the server for Arctic, Tokio Uring, Monoio, Glommio and Compio.
@@ -218,7 +245,7 @@ payload_bytes = [4096, 8192, 16384]
 ```
 
 For each payload size (4, 8 and 16 KiB by default), the runner starts
-one fresh server per runtime in the listed order. The default matrix produces 21 measurements.
+one fresh server per runtime per round. The default matrix produces 21 variants.
 Use a subset of runtimes or a single integer for `payload_bytes` to narrow the comparison.
 
 The server uses the `Matched` profile from `../benches/support/profile.rs`. Each runtime runs
@@ -231,7 +258,7 @@ from `github.com/glommio/glommio` at tag `0.12.0`.
 All servers reuse a 16 KiB buffer per connection and enable TCP_NODELAY. The same load generator
 uses one thread per connection with one outstanding request at a time. It verifies each response.
 Connection and thread setup are outside the timed interval. Throughput includes verification and
-counts payload in one direction. Mean and maximum RTT measure the time from the start of the write
+counts payload in one direction. RTT measures the time from the start of the write
 to the complete read, before verification, using the generator's clock.
 
 ## TCP streaming comparison
@@ -412,6 +439,6 @@ between bursts. JSON also includes the send rate and the number of complete burs
 
 Run `cargo test --features workers` on Linux to exercise 21 echo, 21 streaming, 42 proxy,
 7 connection churn, 21 half-close, 7 idle, 7 abrupt connection, 21 UDP echo, 21 UDP send and
-21 UDP receive and 21 UDP burst measurements.
+21 UDP receive and 21 UDP burst variants, plus the io_uring comparisons, with two repetitions each.
 The integration test substitutes native binaries and local pipes for the cross-build and SSH
 transport. It uses real loopback sockets and shorter workloads, not separate benchmark hosts.

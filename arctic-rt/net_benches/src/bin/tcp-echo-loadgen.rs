@@ -19,8 +19,49 @@ fn mark_chunk(data: &mut [u8], seq: u32) {
     data[..len].copy_from_slice(&bytes[..len]);
 }
 
+const MAX_RTT_SAMPLES: usize = 256 * 1024 * 1024 / size_of::<Duration>();
+
+fn rtt_buffer(connections: usize, requests: usize) -> Result<Vec<Duration>> {
+    let count = connections
+        .checked_mul(requests)
+        .ok_or_else(|| anyhow!("RTT sample count overflow"))?;
+
+    ensure!(count > 0, "no requests to measure");
+    ensure!(
+        count <= MAX_RTT_SAMPLES,
+        "{count} RTT samples exceed the limit of {MAX_RTT_SAMPLES} (256 MiB)"
+    );
+
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(count)?;
+    samples.resize(count, Duration::ZERO);
+    Ok(samples)
+}
+
+fn rtt_percentiles_us(samples: &mut [Duration]) -> Result<[f64; 4]> {
+    ensure!(!samples.is_empty(), "no RTT samples");
+    samples.sort_unstable();
+
+    // Compute one-based nearest ranks in u64 to avoid overflow on 32-bit targets.
+    let percentiles = [500, 950, 990, 999].map(|permille: u64| {
+        let rank = (samples.len() as u64 * permille).div_ceil(1000);
+        samples[rank as usize - 1].as_secs_f64() * 1e6
+    });
+
+    Ok(percentiles)
+}
+
 fn run(load: EchoLoad) -> Result<Value> {
     ensure!(load.payload_bytes > 0, "empty payload");
+    let proxy_stream = load.traffic.filter(|t| t.profile.is_streaming());
+    let is_streaming = load.streaming_echo || proxy_stream.is_some();
+    let requests = load.requests_per_connection as usize;
+
+    let mut samples = if is_streaming {
+        Vec::new()
+    } else {
+        rtt_buffer(load.connections, requests)?
+    };
     let mut streams = Vec::with_capacity(load.connections);
 
     for _ in 0..load.connections {
@@ -42,13 +83,13 @@ fn run(load: EchoLoad) -> Result<Value> {
         .first()
         .map(|s| sockets::client(s, libc::IPPROTO_TCP));
 
-    let proxy_stream = load.traffic.filter(|t| t.profile.is_streaming());
     let (ready, waiting) = mpsc::channel();
     let mut total = Duration::ZERO;
     let mut max = Duration::ZERO;
 
     let elapsed = thread::scope(|scope| -> Result<Duration> {
         let mut workers = Vec::with_capacity(load.connections);
+        let mut chunks = samples.chunks_mut(requests.max(1));
 
         for (id, mut stream) in streams.into_iter().enumerate() {
             if load.streaming_echo {
@@ -72,6 +113,7 @@ fn run(load: EchoLoad) -> Result<Value> {
             }
 
             let ready = ready.clone();
+            let rtts = chunks.next().unwrap_or_default();
 
             let worker = Builder::new().spawn_scoped(scope, move || -> Result<_> {
                 let size = if proxy_stream.is_some() {
@@ -105,7 +147,7 @@ fn run(load: EchoLoad) -> Result<Value> {
                     return Ok((total, max, Instant::now()));
                 }
 
-                for seq in 0..load.requests_per_connection {
+                for (seq, sample) in rtts.iter_mut().enumerate() {
                     request[0] = seq as u8;
                     let before = Instant::now();
                     stream.write_all(&request)?;
@@ -117,6 +159,7 @@ fn run(load: EchoLoad) -> Result<Value> {
                         "bad echo on connection {id}, request {seq}"
                     );
 
+                    *sample = rtt;
                     total += rtt;
                     max = max.max(rtt);
                 }
@@ -160,7 +203,7 @@ fn run(load: EchoLoad) -> Result<Value> {
     let count = load.connections as u64 * u64::from(load.requests_per_connection);
     let seconds = elapsed.as_secs_f64();
 
-    if load.streaming_echo || proxy_stream.is_some() {
+    if is_streaming {
         let bytes = count * load.payload_bytes as u64;
         let has_upload = proxy_stream.is_none_or(|t| t.has_upload());
         let has_download = proxy_stream.is_none_or(|t| t.has_download());
@@ -177,6 +220,8 @@ fn run(load: EchoLoad) -> Result<Value> {
         }));
     }
 
+    let [p50, p95, p99, p999] = rtt_percentiles_us(&mut samples)?;
+
     Ok(json!({
         "socket": socket,
         "requests": count,
@@ -184,6 +229,10 @@ fn run(load: EchoLoad) -> Result<Value> {
         "requests_per_s": count as f64 / seconds,
         "payload_bytes_per_s_each_way": count as f64 * load.payload_bytes as f64 / seconds,
         "mean_rtt_us": total.as_secs_f64() * 1e6 / count as f64,
+        "p50_rtt_us": p50,
+        "p95_rtt_us": p95,
+        "p99_rtt_us": p99,
+        "p999_rtt_us": p999,
         "max_rtt_us": max.as_secs_f64() * 1e6,
     }))
 }
@@ -195,12 +244,75 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+    use std::time::Duration;
 
     use anyhow::{Result, anyhow};
     use net_benches::EchoLoad;
     use net_benches::traffic::configure;
 
-    use super::run;
+    use test_case::test_case;
+
+    use super::{MAX_RTT_SAMPLES, rtt_buffer, rtt_percentiles_us, run};
+
+    #[test]
+    fn nearest_ranks_span_all_connections() -> Result<()> {
+        let mut samples = rtt_buffer(2, 501)?;
+
+        for (index, sample) in samples.iter_mut().rev().enumerate() {
+            *sample = Duration::from_nanos((index as u64 + 1) * 1000 + 250);
+        }
+
+        let actual = rtt_percentiles_us(&mut samples)?;
+        let expected = [501.25, 952.25, 992.25, 1001.25];
+
+        for (value, target) in actual.into_iter().zip(expected) {
+            assert!((value - target).abs() < 1e-9);
+        }
+
+        Ok(())
+    }
+
+    #[test_case(0, 1; "no connections")]
+    #[test_case(1, 0; "no requests")]
+    #[test_case(MAX_RTT_SAMPLES / 2 + 1, 2; "combined limit")]
+    #[test_case(usize::MAX, 2; "count overflow")]
+    fn rejects_invalid_sample_counts(connections: usize, requests: usize) {
+        assert!(rtt_buffer(connections, requests).is_err());
+    }
+
+    const RTT_KEYS: [&str; 4] = ["p50_rtt_us", "p95_rtt_us", "p99_rtt_us", "p999_rtt_us"];
+
+    #[test]
+    fn single_echo_reports_max_at_every_percentile() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+
+        let load = EchoLoad {
+            address: listener.local_addr()?,
+            connections: 1,
+            requests_per_connection: 1,
+            payload_bytes: 1,
+            streaming_echo: false,
+            traffic: None,
+        };
+
+        let peer = thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            configure(&stream)?;
+            let mut data = [0];
+            stream.read_exact(&mut data)?;
+            stream.write_all(&data)?;
+            Ok(())
+        });
+
+        let metrics = run(load)?;
+        peer.join().map_err(|_| anyhow!("peer panicked"))??;
+
+        for key in RTT_KEYS {
+            assert_eq!(metrics[key], metrics["max_rtt_us"]);
+        }
+
+        Ok(())
+    }
 
     #[test]
     fn sends_all_chunks_before_waiting_for_echo() -> Result<()> {
@@ -229,6 +341,10 @@ mod tests {
         peer.join().map_err(|_| anyhow!("peer panicked"))??;
         assert_eq!(metrics["uploaded_bytes"], 65536);
         assert_eq!(metrics["downloaded_bytes"], 65536);
+
+        for key in RTT_KEYS {
+            assert!(metrics.get(key).is_none());
+        }
         Ok(())
     }
 }

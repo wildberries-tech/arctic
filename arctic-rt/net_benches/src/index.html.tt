@@ -14,6 +14,10 @@
     {{ else }}<h1>Network · runtime comparison</h1>{{ endif }}
     <p>Matched profile · single-threaded executors · suite start {environment.timestamp} ms since Unix epoch</p>
     <p>↑ Higher is better · ↓ Lower is better · Each chart starts at zero and scales independently.</p>
+    <p>{repetitions} run(s) per variant · <a href="{{ if feature }}io-uring{{ else }}index{{ endif }}.stats.json">Aggregate JSON</a></p>
+    {{ if repeated }}
+    <p>Bars show medians across successful runs. Whiskers and brackets show the middle 50% (Q1–Q3), not confidence intervals. RTT percentiles are measured within each run before aggregation. Incomplete series are not ranked.</p>
+    {{ endif }}
   </header>
   {{ if summary }}{{ call summary with summary }}{{ endif }}
   <aside class="context" id="environment">
@@ -91,7 +95,7 @@
       <table><tbody>
         {{ for field in section.settings }}<tr><th>{field.name}</th><td>{field.value}</td></tr>{{ endfor }}
       </tbody></table>
-      <p>getsockopt before timing. TCP listeners are not established streams. Autotuning can change buffer sizes later. No sampling inside timed connection cycles.</p>
+      <p>First successful run. getsockopt before timing. TCP listeners are not established streams. Autotuning can change buffer sizes later. No sampling inside timed connection cycles.</p>
       <div class="table"><table>
         <thead><tr><th>{{ if feature }}Operation{{ else }}Runtime{{ endif }}</th><th>Role</th><th>Socket</th><th>Observed options</th></tr></thead>
         <tbody>
@@ -110,7 +114,7 @@
         <tr><th>{row.runtime}</th><td>{row.counters.submissions}</td><td>{row.counters.results}</td><td>{row.counters.buffer_exhaustions}</td></tr>
       {{ endif }}{{ endfor }}</tbody>
     </table></div>
-    <p>Counts exclude sends. {{ if section.buffers }}Submissions include EOF and retries. Successful receives count only data reads.{{ else }}Submissions include outstanding requests at shutdown.{{ endif }}</p>
+    <p>Median counts across successful runs. Counts exclude sends. {{ if section.buffers }}Submissions include EOF and retries. Successful receives count only data reads.{{ else }}Submissions include outstanding requests at shutdown.{{ endif }}</p>
     {{ endif }}
     <div class="charts">
       {{ for plot in section.plots }}
@@ -123,9 +127,15 @@
         <tbody>
         {{ for row in section.rows }}
           <tr><th><a href="{row.file}">{row.runtime}</a></th><td>{row.version}</td>
-            {{ if row.error }}<td class="error" colspan="4">{row.error}</td>
-            {{ else }}{{ for cell in row.values }}<td>{cell}</td>{{ endfor }}{{ endif }}
+            {{ if row.error }}<td class="error" colspan="{section.columns}">{row.error}</td>
+            {{ else }}{{ for cell in row.values }}<td>{cell.median}{{ if cell.interval }}<br><small>{cell.interval}</small>{{ endif }}</td>{{ endfor }}{{ endif }}
           </tr>
+          {{ if repeated }}
+          <tr><td colspan="2"{{ if row.incomplete }} class="error"{{ endif }}>{row.successful}/{repetitions} successful</td>
+            <td colspan="{section.columns}">{{ for attempt in row.attempts }}<a href="{attempt.file}">Run {attempt.number}</a>{{ if attempt.error }} <span class="error">{attempt.error}</span>{{ endif }} {{ endfor }}</td>
+          </tr>
+          {{ endif }}
+
         {{ endfor }}
         </tbody>
       </table>

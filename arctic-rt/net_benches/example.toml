@@ -14,6 +14,9 @@ ip = "10.0.0.2"
 ssh = "bench@backend.example.org"
 ip = "10.0.0.3"
 
+[measurement]
+repetitions = 5
+
 [scenarios.send_zc]
 enabled = false
 port = 9008

@@ -1,3 +1,4 @@
+mod stats;
 #[path = "../../benches/support/bench_report/summary.rs"]
 mod summary;
 
@@ -15,6 +16,7 @@ use tinytemplate::TinyTemplate;
 use crate::environment::{Environment, fields, socket_settings};
 use crate::scenario::{Config, Feature, Plan, Scenario};
 
+use self::stats::Series;
 use self::summary::Summary;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -54,6 +56,10 @@ pub enum Metrics {
         payload_bytes_per_s_each_way: f64,
         mean_rtt_us: f64,
         max_rtt_us: f64,
+        p50_rtt_us: f64,
+        p95_rtt_us: f64,
+        p99_rtt_us: f64,
+        p999_rtt_us: f64,
     },
     HalfClose {
         completed_connections: u64,
@@ -307,9 +313,10 @@ impl Metrics {
         match *self {
             Self::Exchange {
                 requests_per_s,
-                mean_rtt_us,
+                p50_rtt_us,
+                p99_rtt_us,
                 ..
-            } => vec![requests_per_s, -mean_rtt_us],
+            } => vec![requests_per_s, -p50_rtt_us, -p99_rtt_us],
             Self::Stream {
                 upload_bytes_per_s,
                 download_bytes_per_s,
@@ -360,6 +367,23 @@ impl Metrics {
                 vec![delivered_mib_per_s, -cpu_ms_per_gib]
             }
         }
+    }
+
+    fn observations(&self) -> Vec<f64> {
+        let mut values = self.values().to_vec();
+
+        if let Self::Exchange {
+            p50_rtt_us,
+            p95_rtt_us,
+            p99_rtt_us,
+            p999_rtt_us,
+            ..
+        } = *self
+        {
+            values.extend([p50_rtt_us, p95_rtt_us, p99_rtt_us, p999_rtt_us]);
+        }
+
+        values
     }
 
     fn values(&self) -> [f64; 4] {
@@ -417,6 +441,7 @@ impl Metrics {
                 payload_bytes_per_s_each_way,
                 mean_rtt_us,
                 max_rtt_us,
+                ..
             } => [
                 requests_per_s,
                 payload_bytes_per_s_each_way / MIB,
@@ -529,12 +554,12 @@ fn series(plan: &Plan<'_>) -> Result<String> {
     Ok(name.as_str().context("invalid runtime name")?.to_owned())
 }
 
-fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
-    let value = |row: &Measurement| row.result.as_ref().ok().map(|m| m.values()[column]);
+fn chart(rows: &[(&Plan<'_>, &Series<'_>)], column: usize) -> Result<String> {
+    let value = |row: &Series<'_>| row.stats.get(column).copied();
 
     let max = rows
         .iter()
-        .filter_map(|(_, row)| value(row))
+        .filter_map(|(_, row)| value(row).map(|stats| stats.q3))
         .fold(0., f64::max);
 
     let mut svg = String::new();
@@ -559,13 +584,27 @@ fn chart(rows: &[(&Plan<'_>, &Measurement)], column: usize) -> Result<String> {
                 _ => color(plan.runtime),
             };
 
-            if let Some(n) = value(row) {
-                let width = (260. * n / max.max(f64::EPSILON)).round() as i32;
-
-                let bar = Rectangle::new([(100, y), (100 + width, y + 20)], fill.filled());
-
+            if let Some(stats) = value(row) {
+                let x = |n: f64| 100 + (260. * n / max.max(f64::EPSILON)).round() as i32;
+                let bar = Rectangle::new([(100, y), (x(stats.median), y + 20)], fill.filled());
                 area.draw(&bar)?;
-                area.draw_text(&format_metric(n), &text, (108 + width, y + 3))?;
+
+                if row.successes > 1 {
+                    let left = x(stats.q1);
+                    let right = x(stats.q3);
+                    let style = BLACK.stroke_width(2);
+                    area.draw(&PathElement::new([(left, y + 10), (right, y + 10)], style))?;
+
+                    for edge in [left, right] {
+                        area.draw(&PathElement::new([(edge, y + 6), (edge, y + 14)], style))?;
+                    }
+                }
+
+                area.draw_text(
+                    &format_metric(stats.median),
+                    &text,
+                    (x(stats.q3) + 8, y + 3),
+                )?;
             } else {
                 area.draw_text("Failed", &text, (108, y + 3))?;
             }
@@ -581,7 +620,7 @@ pub fn write(
     dir: &Path,
     config: &Config,
     plans: &[Plan<'_>],
-    results: &[Measurement],
+    results: &[Vec<Measurement>],
     environment: &Environment,
 ) -> Result<()> {
     // Feature scenarios are appended after the runtime suite by the planner.
@@ -597,8 +636,13 @@ pub fn write(
             continue;
         }
 
-        let page = render(config, &plans[range.clone()], &results[range], environment)?;
+        let (page, statistics) =
+            render(config, &plans[range.clone()], &results[range], environment)?;
         let path = dir.join(file);
+        fs::write(
+            path.with_extension("stats.json"),
+            serde_json::to_vec_pretty(&statistics)?,
+        )?;
         fs::write(&path, page)?;
         eprintln!("HTML report: {}", path.display());
     }
@@ -619,18 +663,14 @@ fn size_label(bytes: usize) -> String {
 fn render(
     config: &Config,
     plans: &[Plan<'_>],
-    results: &[Measurement],
+    results: &[Vec<Measurement>],
     environment: &Environment,
-) -> Result<String> {
+) -> Result<(String, Vec<Value>)> {
     let is_feature = plans.first().is_some_and(|p| p.feature.is_some());
-    let rows: Vec<_> = plans.iter().zip(results).collect();
-
-    let groups = rows.chunk_by(|(a, _), (b, _)| {
-        a.run == b.run
-            && a.profile == b.profile
-            && a.payload_bytes == b.payload_bytes
-            && a.half_close == b.half_close
-    });
+    let series_data: Vec<_> = results.iter().map(|rows| Series::new(rows)).collect();
+    let rows: Vec<_> = plans.iter().zip(&series_data).collect();
+    let groups = rows.chunk_by(|(a, _), (b, _)| a.same_group(b));
+    let mut statistics = Vec::new();
 
     let mut sections = Vec::new();
     let mut summary = (!is_feature).then(|| {
@@ -752,6 +792,18 @@ fn render(
             exchange_titles
         };
 
+        let is_exchange = titles == exchange_titles;
+        let mut titles = titles.to_vec();
+
+        if is_exchange {
+            titles.extend([
+                "P50 RTT (µs) ↓",
+                "P95 RTT (µs) ↓",
+                "P99 RTT (µs) ↓",
+                "P99.9 RTT (µs) ↓",
+            ]);
+        }
+
         let mut plots = Vec::new();
         let mut data = Vec::new();
 
@@ -764,27 +816,39 @@ fn render(
         let mut metrics = BTreeMap::new();
 
         for (plan, row) in group {
-            let raw = row.result.as_ref().ok().map(Metrics::values);
-            let values = raw.map(|values| values.map(format_metric));
             let runtime = series(plan)?;
 
             if summary.is_some() {
-                let directed = row
-                    .result
-                    .as_ref()
-                    .map(Metrics::score_inputs)
-                    .unwrap_or_default();
-
-                metrics.insert(runtime.clone(), directed);
+                metrics.insert(runtime.clone(), row.scores());
             }
+
+            let first = row.attempts.first().context("missing measurement")?;
+
+            let sample = row
+                .attempts
+                .iter()
+                .find(|a| a.result.is_ok())
+                .unwrap_or(first);
+
+            let attempts: Vec<_> = row.attempts.iter().enumerate().map(|(i, attempt)| {
+                json!({"number": i + 1, "file": attempt.file, "error": attempt.result.as_ref().err()})
+            }).collect();
+
+            let distributions: BTreeMap<_, _> = titles.iter().zip(&row.stats).collect();
+
+            statistics.push(json!({
+                "scenario": scenario, "profile": plan.profile, "payload_bytes": plan.payload_bytes,
+                "runtime": plan.runtime, "series": runtime, "attempts": attempts,
+                "successful": row.successes, "metrics": distributions,
+            }));
 
             data.push(json!({
                 "runtime": runtime,
                 "version": environment.runtime_version(plan.runtime).unwrap_or("—"),
-                "samples": row.samples, "counters": row.counters,
-                "file": row.file,
-                "values": values,
-                "error": row.result.as_ref().err(),
+                "samples": sample.samples, "counters": row.counters(),
+                "file": first.file, "attempts": attempts, "successful": row.successes,
+                "values": row.cells(), "incomplete": !row.is_complete(),
+                "error": if row.successes == 0 { first.result.as_ref().err() } else { None },
             }));
         }
 
@@ -811,23 +875,28 @@ fn render(
                 .unwrap_or_default();
 
             let title = format!("{} · {name}{suffix} · {size}", plan.run + 1);
-            let width = metrics.values().map(Vec::len).max().unwrap_or_default();
-            summary.add(title, metrics, width.max(1))
+            if is_exchange {
+                summary.add_weighted(title, metrics, &[0.5, 0.2, 0.3])
+            } else {
+                let width = metrics.values().map(Vec::len).max().unwrap_or_default();
+                summary.add(title, metrics, width.max(1))
+            }
         });
 
         let mut changes = Vec::new();
 
         if let [(base, a), (candidate, b)] = group
             && let (Some(base), Some(candidate)) = (base.feature, candidate.feature)
-            && let (Ok(a), Ok(b)) = (&a.result, &b.result)
+            && a.is_complete()
+            && b.is_complete()
         {
-            let baseline = a.values();
-            let current = b.values();
             changes.push(format!("{} relative to {}", candidate.name(), base.name()));
 
             for (i, metric) in chart_titles.iter().enumerate() {
-                if baseline[i] > 0. {
-                    let delta = 100. * (current[i] / baseline[i] - 1.);
+                let baseline = a.stats[i].median;
+
+                if baseline > 0. {
+                    let delta = 100. * (b.stats[i].median / baseline - 1.);
                     changes.push(format!("{metric} {delta:+.2}%"));
                 }
             }
@@ -843,7 +912,7 @@ fn render(
             "cycles": plan.driver.params["cycles_per_client"], "half_close": plan.half_close.is_some(),
             "settings": fields(&socket_settings(plan, scenario)),
             "protocol": if scenario.is_udp() { "UDP" } else { "TCP" },
-            "plots": plots, "rows": data, "titles": titles,
+            "plots": plots, "rows": data, "titles": titles, "columns": titles.len(),
         }));
     }
 
@@ -852,20 +921,20 @@ fn render(
     template.add_template("index", include_str!("index.html.tt"))?;
 
     let summary = summary.map(|table| {
-        table.context("Echo uses request or reply rate and mean RTT. Streaming uses total throughput. Connection tests use connection or reset rate, mean cycle time and mean connect time or TTFB. Idle uses all four metrics. UDP also scores delivery percentage (100 minus loss), with delivered packets/s for one-way traffic and complete burst percentage for bursts. Maximum latency and duplicate units are diagnostic only.")
+        table.context("Only complete series are scored. TCP request/response uses requests/s (50%), P50 RTT (20%) and P99 RTT (30%). Other scenarios use equal weights. UDP echo uses replies/s, mean RTT and delivery percentage. Streaming uses total throughput. Connection tests use connection or reset rate, mean cycle time and mean connect time or TTFB. Idle uses all four metrics. UDP also scores delivery percentage (100 minus loss), with delivered packets/s for one-way traffic and complete burst percentage for bursts. Maximum latency and duplicate units are diagnostic only.")
     });
 
     let has_udp = plans.iter().any(|p| config.runs[p.run].is_udp());
     let has_tcp = plans.iter().any(|p| !config.runs[p.run].is_udp());
 
     let context = json!({
-        "feature": is_feature,
+        "feature": is_feature, "repetitions": config.repetitions(), "repeated": config.repetitions() > 1,
         "environment": environment.html(is_feature, has_tcp, has_udp), "sections": sections, "css": include_str!("style.css"),
         "summary_css": summary::CSS,
         "summary": summary,
     });
 
-    Ok(template.render("index", &context)?)
+    Ok((template.render("index", &context)?, statistics))
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -875,15 +944,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn echo_scores_only_request_rate_and_mean_rtt() {
+    fn echo_scores_request_rate_and_rtt_percentiles() {
         let echo = Metrics::Exchange {
             requests_per_s: 4500.,
             payload_bytes_per_s_each_way: 4500. * 4096.,
             mean_rtt_us: 1600.,
             max_rtt_us: 15000.,
+            p50_rtt_us: 1500.,
+            p95_rtt_us: 2000.,
+            p99_rtt_us: 2500.,
+            p999_rtt_us: 4000.,
         };
 
-        assert_eq!(echo.score_inputs(), [4500., -1600.]);
+        assert_eq!(echo.score_inputs(), [4500., -1500., -2500.]);
     }
 
     #[test]
@@ -961,11 +1034,16 @@ mod tests {
                     payload_bytes_per_s_each_way: 1048576.,
                     mean_rtt_us: 8.,
                     max_rtt_us: 16.,
+                    p50_rtt_us: 7.,
+                    p95_rtt_us: 9.,
+                    p99_rtt_us: 11.,
+                    p999_rtt_us: 14.,
                 }),
             },
         ];
 
-        let page = render(&config, &plans, &results, &Environment::default())?;
+        let results = results.map(|measurement| vec![measurement]);
+        let (page, _) = render(&config, &plans, &results, &Environment::default())?;
         assert_eq!(page.matches("<section id=\"scenario-").count(), 2);
         assert!(page.contains("href=\"#scenario-2\""));
         assert!(page.contains("&lt;failed&gt;"));

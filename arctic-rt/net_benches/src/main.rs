@@ -138,7 +138,7 @@ fn main() -> Result<()> {
 
     ensure!(args.next().is_none(), "unexpected arguments");
     let config: Config = toml::from_str(&fs::read_to_string(file)?)?;
-    let plans = config.plans()?;
+    let mut plans = config.plans()?;
     let paths = build(&plans)?;
     let mut deployment = Deployment::prepare(&plans, &paths)?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
@@ -146,11 +146,29 @@ fn main() -> Result<()> {
     fs::create_dir_all(&dir)?;
 
     let environment = Environment::collect(&plans, &config, &mut deployment, timestamp);
-    let mut measurements = Vec::with_capacity(plans.len());
+    let repetitions = config.repetitions();
+    let order = scenario::schedule(&plans, repetitions);
     let mut failures = 0;
 
-    for (i, plan) in plans.iter().enumerate() {
-        let file = format!("{:03}.json", i + 1);
+    let mut measurements: Vec<_> = plans
+        .iter()
+        .map(|_| Vec::with_capacity(repetitions))
+        .collect();
+
+    for (step, (i, round)) in order.iter().copied().enumerate() {
+        let plan = &mut plans[i];
+        let scenario = &config.runs[plan.run];
+
+        if round > 0 && scenario.udp_flow().is_some() {
+            plan.advance_udp_tag()?;
+        }
+
+        let file = if round == 0 {
+            format!("{:03}.json", i + 1)
+        } else {
+            format!("{:03}-r{:02}.json", i + 1, round + 1)
+        };
+
         let path = dir.join(&file);
 
         let workload = match (plan.idle_ms, plan.feature) {
@@ -163,19 +181,22 @@ fn main() -> Result<()> {
         };
 
         eprintln!(
-            "{}/{} {:?} {workload} -> {}",
-            i + 1,
-            plans.len(),
+            "{}/{} round {}/{repetitions} {:?} {workload} -> {}",
+            step + 1,
+            order.len(),
+            round + 1,
             plan.runtime,
             path.display()
         );
 
-        let scenario = &config.runs[plan.run];
         let started = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
 
         let mut report = json!({
             "context": environment.measurement(plan, scenario),
             "started_unix_ms": started,
+            "repetition": round + 1,
+            "repetitions": repetitions,
+            "execution_order": step + 1,
             "run": scenario,
             "run_number": plan.run + 1,
             "runtime": plan.runtime,
@@ -235,7 +256,7 @@ fn main() -> Result<()> {
         let server = &report["reports"][1]["metrics"];
         let counters = server.get("submissions").map(|_| server.clone());
 
-        measurements.push(Measurement {
+        measurements[i].push(Measurement {
             counters,
             file,
             result,

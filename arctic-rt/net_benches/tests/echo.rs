@@ -84,6 +84,7 @@ esac
     let backend = TcpListener::bind("127.0.0.2:0")?.local_addr()?.port();
 
     let mut config: toml::Table = toml::from_str(include_str!("../example.toml"))?;
+    config["measurement"]["repetitions"] = 2.into();
     config["machines"]["server"]["ip"] = "127.0.0.1".into();
     config["machines"]["loadgen"]["ip"] = "127.0.0.3".into();
     config["machines"]["upstream"]["ip"] = "127.0.0.2".into();
@@ -245,7 +246,30 @@ esac
     }
 
     assert!(!html.contains("bench@"));
-    assert_eq!(html.matches("<svg").count(), 120);
+    assert_eq!(html.matches("<svg").count(), 140);
+    assert!(html.contains("P99.9 RTT"));
+    assert!(html.contains("001-r02.json"));
+    assert!(html.contains("2/2 successful"));
+    let stats: Value = serde_json::from_slice(&fs::read(reports.join("index.stats.json"))?)?;
+    assert_eq!(stats[0]["successful"], 2);
+    let second: Value = serde_json::from_slice(&fs::read(reports.join("001-r02.json"))?)?;
+    assert_eq!(second["repetition"], 2);
+    assert_eq!(second["execution_order"], 14);
+    let first: Value = serde_json::from_slice(&fs::read(reports.join("001.json"))?)?;
+
+    let rate = |v: &Value| {
+        v["reports"][0]["metrics"]["requests_per_s"]
+            .as_f64()
+            .context("missing rate")
+    };
+
+    let expected = (rate(&first)? + rate(&second)?) / 2.;
+
+    let median = stats[0]["metrics"]["Requests/s ↑"]["median"]
+        .as_f64()
+        .context("missing median")?;
+
+    assert!((median - expected).abs() < 1e-6);
     assert_eq!(html.matches("<section id=\"scenario-").count(), 30);
     assert_eq!(html.matches("background:hsl(").count(), 210);
 
@@ -490,6 +514,12 @@ esac
     ];
 
     for (first, scenario, source, destination) in flows {
+        let first_path = reports.join(format!("{first:03}.json"));
+        let second_path = reports.join(format!("{first:03}-r02.json"));
+        let a: Value = serde_json::from_slice(&fs::read(first_path)?)?;
+        let b: Value = serde_json::from_slice(&fs::read(second_path)?)?;
+        assert_ne!(a["driver_parameters"]["tag"], b["driver_parameters"]["tag"]);
+
         for i in 0..21 {
             let file = format!("{:03}.json", first + i);
             let report: Value = serde_json::from_slice(&fs::read(reports.join(&file))?)?;
@@ -540,7 +570,9 @@ esac
     assert!(!features.contains("Runtime · tokio"));
     assert!(features.contains("Runtime · arctic-rt"));
     assert_eq!(features.matches("send_zc relative to send").count(), 2);
-    assert_eq!(features.matches("<svg").count(), 28);
+    assert_eq!(features.matches("<svg").count(), 44);
+    assert!(features.contains("226-r02.json"));
+    assert!(reports.join("io-uring.stats.json").is_file());
     assert_eq!(features.matches("fixed relative to plain").count(), 2);
     assert!(!html.contains("TCP fixed buffers"));
 

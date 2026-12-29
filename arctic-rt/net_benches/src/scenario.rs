@@ -65,9 +65,23 @@ struct Machines {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Measurement {
+    repetitions: usize,
+}
+
+impl Default for Measurement {
+    fn default() -> Self {
+        Self { repetitions: 1 }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     machines: Machines,
+    #[serde(default)]
+    measurement: Measurement,
     #[serde(rename = "scenarios", deserialize_with = "scenarios")]
     pub runs: Vec<Scenario>,
 }
@@ -277,9 +291,36 @@ pub struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
+    pub fn same_group(&self, other: &Self) -> bool {
+        self.run == other.run
+            && self.profile == other.profile
+            && self.payload_bytes == other.payload_bytes
+            && self.half_close == other.half_close
+    }
+
     pub fn workers(&self) -> impl Iterator<Item = &Worker<'a>> {
         std::iter::once(&self.driver).chain(&self.services)
     }
+}
+
+/// Returns zero-based plan and repetition indices in execution order.
+pub fn schedule(plans: &[Plan<'_>], repetitions: usize) -> Vec<(usize, usize)> {
+    let mut order = Vec::with_capacity(plans.len() * repetitions);
+    let mut start = 0;
+
+    for group in plans.chunk_by(Plan::same_group) {
+        let end = start + group.len();
+
+        for repetition in 0..repetitions {
+            let first = start + repetition % group.len();
+            let indices = (first..end).chain(start..first);
+            order.extend(indices.map(|index| (index, repetition)));
+        }
+
+        start = end;
+    }
+
+    order
 }
 
 fn validate_list<T: PartialEq>(values: &[T], name: &str) -> Result<()> {
@@ -293,7 +334,15 @@ fn validate_list<T: PartialEq>(values: &[T], name: &str) -> Result<()> {
 }
 
 impl Config {
+    pub fn repetitions(&self) -> usize {
+        self.measurement.repetitions
+    }
+
     pub fn plans(&self) -> Result<Vec<Plan<'_>>> {
+        ensure!(
+            (1..=100).contains(&self.repetitions()),
+            "measurement.repetitions must be in 1..=100"
+        );
         ensure!(!self.runs.is_empty(), "no enabled scenarios");
         self.machines.loadgen.validate(Role::Loadgen)?;
         self.machines.server.validate(Role::Server)?;
@@ -347,9 +396,68 @@ impl Config {
 mod tests {
     use test_case::test_case;
 
-    use super::{Config, Role};
+    use super::{Config, Role, schedule};
 
     const EXAMPLE: &str = include_str!("../example.toml");
+
+    #[test]
+    fn missing_measurement_preserves_plan_order() {
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        input.remove("measurement");
+        let config: Config = input.try_into().expect("valid config without measurement");
+        let plans = config.plans().expect("valid plans");
+        let expected: Vec<_> = (0..plans.len()).map(|index| (index, 0)).collect();
+
+        assert_eq!(config.repetitions(), 1);
+        assert_eq!(schedule(&plans, config.repetitions()), expected);
+    }
+
+    #[test_case(0, false)]
+    #[test_case(1, true)]
+    #[test_case(100, true)]
+    #[test_case(101, false)]
+    fn repetition_limits(repetitions: i64, is_valid: bool) {
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        input["measurement"]["repetitions"] = repetitions.into();
+        let config: Config = input.try_into().expect("valid config syntax");
+        assert_eq!(config.plans().is_ok(), is_valid);
+    }
+
+    #[test]
+    fn schedule_rotates_each_contiguous_group_independently() {
+        let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
+        let mut plans = config.plans().expect("valid plans");
+        assert_eq!(config.repetitions(), 5);
+        assert!(schedule(&[], config.repetitions()).is_empty());
+
+        plans.truncate(6);
+        plans[3].payload_bytes = 1;
+        plans[4].payload_bytes = 1;
+
+        let expected = [
+            [(0, 0), (1, 0), (2, 0)],
+            [(1, 1), (2, 1), (0, 1)],
+            [(2, 2), (0, 2), (1, 2)],
+            [(0, 3), (1, 3), (2, 3)],
+        ];
+
+        let order = schedule(&plans, 4);
+        assert_eq!(&order[..12], expected.as_flattened());
+
+        let second = [
+            (3, 0),
+            (4, 0),
+            (4, 1),
+            (3, 1),
+            (3, 2),
+            (4, 2),
+            (4, 3),
+            (3, 3),
+        ];
+
+        assert_eq!(&order[12..20], second);
+        assert_eq!(&order[20..], [(5, 0), (5, 1), (5, 2), (5, 3)]);
+    }
 
     #[test_case("tcp_echo", "tcp_streaming"; "request response")]
     #[test_case("tcp_streaming", "tcp_echo"; "continuous stream")]

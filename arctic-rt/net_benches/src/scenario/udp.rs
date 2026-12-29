@@ -46,6 +46,21 @@ impl UdpStream {
     }
 }
 
+impl Plan<'_> {
+    // Delayed datagrams from an earlier repetition must not count as fresh deliveries.
+    pub fn advance_udp_tag(&mut self) -> Result<()> {
+        let previous: u32 = serde_json::from_value(self.driver.params["tag"].clone())?;
+        let tag = previous.wrapping_add(1);
+        self.driver.params["tag"] = tag.into();
+
+        for service in &mut self.services {
+            service.params["tag"] = tag.into();
+        }
+
+        Ok(())
+    }
+}
+
 impl Config {
     pub(super) fn expand_flow<'a>(
         &'a self,

@@ -1,6 +1,7 @@
 //! Shared by the microbenchmark and network reports.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter;
 
 use serde_json::{Value, json};
 
@@ -19,17 +20,38 @@ impl Summary {
     pub fn add(
         &mut self,
         title: String,
-        mut values: BTreeMap<String, Vec<f64>>,
+        values: BTreeMap<String, Vec<f64>>,
         width: usize,
     ) -> String {
+        self.add_inner(title, values, iter::repeat_n(1., width))
+    }
+
+    /// One weight per column. Weights affect only ratio scores.
+    pub fn add_weighted(
+        &mut self,
+        title: String,
+        values: BTreeMap<String, Vec<f64>>,
+        weights: &[f64],
+    ) -> String {
+        self.add_inner(title, values, weights.iter().copied())
+    }
+
+    fn add_inner(
+        &mut self,
+        title: String,
+        mut values: BTreeMap<String, Vec<f64>>,
+        weights: impl ExactSizeIterator<Item = f64>,
+    ) -> String {
+        let width = weights.len();
         self.runtimes.extend(values.keys().cloned());
         values.retain(|_, row| row.len() == width && row.iter().all(|x| x.is_finite()));
 
         let scores = if self.use_ratios {
-            relative_scores(&values)
+            relative_scores(&values, weights)
         } else {
             scores(&values)
         };
+
         self.rows.push((title, scores));
         format!("scenario-{}", self.rows.len())
     }
@@ -58,17 +80,22 @@ impl Summary {
 }
 
 // Negative values encode costs. A zero cost has no meaningful ratio to a positive cost.
-fn relative_scores(values: &BTreeMap<String, Vec<f64>>) -> BTreeMap<String, f64> {
+fn relative_scores(
+    values: &BTreeMap<String, Vec<f64>>,
+    weights: impl IntoIterator<Item = f64>,
+) -> BTreeMap<String, f64> {
     let mut totals = BTreeMap::new();
 
     if values.len() < 2 {
         return totals;
     }
 
-    let width = values.values().map(Vec::len).min().unwrap_or_default();
-    let mut count = 0;
+    let mut total_weight = 0.;
 
-    for column in 0..width {
+    for (column, weight) in weights.into_iter().enumerate() {
+        if !weight.is_finite() || weight <= 0. {
+            continue;
+        }
         let best = values
             .values()
             .map(|row| row[column])
@@ -78,7 +105,7 @@ fn relative_scores(values: &BTreeMap<String, Vec<f64>>) -> BTreeMap<String, f64>
             continue;
         }
 
-        count += 1;
+        total_weight += weight;
 
         for (name, row) in values {
             let value = row[column];
@@ -89,16 +116,16 @@ fn relative_scores(values: &BTreeMap<String, Vec<f64>>) -> BTreeMap<String, f64>
                 best / value
             };
 
-            *totals.entry(name.clone()).or_insert(1.) *= ratio;
+            *totals.entry(name.clone()).or_insert(0.) += weight * ratio.ln();
         }
     }
 
-    if count == 0 {
+    if total_weight == 0. {
         return values.keys().map(|name| (name.clone(), 100.)).collect();
     }
 
     for total in totals.values_mut() {
-        *total = 100. * total.powf(1. / f64::from(count));
+        *total = 100. * (*total / total_weight).exp();
     }
 
     totals
@@ -157,7 +184,7 @@ mod tests {
             ("b".into(), vec![97., -100.]),
         ]);
 
-        let result = relative_scores(&values);
+        let result = relative_scores(&values, [1., 1.]);
         assert_eq!(result["a"], 100.);
         assert!((result["b"] - 97.).abs() < 1e-9);
     }
@@ -169,9 +196,36 @@ mod tests {
             ("b".into(), vec![25., -1., -5.]),
         ]);
 
-        let result = relative_scores(&values);
+        let result = relative_scores(&values, [1., 1., 1.]);
         assert_eq!(result["a"], 50.);
         assert_eq!(result["b"], 50.);
+    }
+
+    #[test]
+    fn weighted_ratios_renormalize_after_skipping_zero_best() {
+        let mut summary = Summary {
+            use_ratios: true,
+            ..Summary::default()
+        };
+
+        let weights = [0.5, 0.2, 0.3];
+        let values = BTreeMap::from([
+            ("a".into(), vec![100., -1., -1.]),
+            ("b".into(), vec![50., -4., -8.]),
+        ]);
+
+        summary.add_weighted("all".into(), values, &weights);
+        let expected = 100. * 0.5_f64.powf(0.5 + 2. * 0.2 + 3. * 0.3);
+        assert!((summary.rows[0].1["b"] - expected).abs() < 1e-9);
+
+        let values = BTreeMap::from([
+            ("a".into(), vec![100., 0., -1.]),
+            ("b".into(), vec![50., -4., -8.]),
+        ]);
+
+        summary.add_weighted("zero".into(), values, &weights);
+        let expected = 100. * 0.5_f64.powf((0.5 + 3. * 0.3) / 0.8);
+        assert!((summary.rows[1].1["b"] - expected).abs() < 1e-9);
     }
 
     #[test]
