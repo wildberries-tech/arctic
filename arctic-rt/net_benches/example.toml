@@ -20,21 +20,21 @@ warmup_ms = 3000
 loadgen_threads = 4
 
 [scenarios.send_zc]
-enabled = false
+enabled = true
 port = 9008
 connections = [1, 4, 16, 64]
 bytes_per_connection = 134217728
 payload_bytes = [4096, 16384, 65536, 262144, 1048576]
 
 [scenarios.tcp_recv_multi]
-enabled = false
+enabled = true
 port = 9010
 connections = [1, 8, 32, 128]
 requests_per_connection = 4096
 payload_bytes = [4096, 8192, 16384]
 
 [scenarios.udp_recv_multi]
-enabled = false
+enabled = true
 port = 9011
 clients = [1, 8, 32, 128]
 requests_per_client = 10000
@@ -42,7 +42,7 @@ timeout_ms = 100
 payload_bytes = [64, 512, 1200]
 
 [scenarios.tcp_provided_buffers]
-enabled = false
+enabled = true
 port = 9020
 connections = [1, 8, 32, 64]
 requests_per_connection = 10000
@@ -50,7 +50,7 @@ buffer_bytes = 16384
 payload_bytes = [64, 512, 4096]
 
 [scenarios.tcp_fixed_buffers]
-enabled = false
+enabled = true
 port = 9021
 connections = [1, 8, 32, 64]
 requests_per_connection = 10000

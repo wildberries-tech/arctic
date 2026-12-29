@@ -509,6 +509,12 @@ mod tests {
     fn upstream_inherits_loadgen_pool_size() {
         let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
         input["measurement"]["loadgen_threads"] = 3.into();
+
+        input["scenarios"]["tcp_proxy"]
+            .as_table_mut()
+            .expect("proxy settings")
+            .remove("upstream_threads");
+
         let config: Config = input.try_into().expect("valid config syntax");
         let plans = config.plans().expect("valid plans");
 
@@ -721,27 +727,23 @@ mod tests {
         assert_eq!(&order[20..], [(5, 0), (5, 1), (5, 2), (5, 3)]);
     }
 
-    #[test_case("tcp_echo", "tcp_streaming"; "request response")]
-    #[test_case("tcp_streaming", "tcp_echo"; "continuous stream")]
-    fn direct_workloads_only_need_two_roles(active: &str, disabled: &str) {
+    #[test_case("tcp_echo", false; "request response")]
+    #[test_case("tcp_streaming", true; "continuous stream")]
+    fn direct_workloads_only_need_two_roles(active: &str, is_streaming: bool) {
         let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
-        input["scenarios"]["tcp_proxy"]["enabled"] = false.into();
-        input["scenarios"][disabled]["enabled"] = false.into();
-        input["scenarios"]["tcp_connection_churn"]["enabled"] = false.into();
-        input["scenarios"]["tcp_half_close"]["enabled"] = false.into();
-        input["scenarios"]["tcp_idle"]["enabled"] = false.into();
-        input["scenarios"]["tcp_abrupt"]["enabled"] = false.into();
-        input["scenarios"]["udp_echo"]["enabled"] = false.into();
-        input["scenarios"]["udp_send"]["enabled"] = false.into();
-        input["scenarios"]["udp_receive"]["enabled"] = false.into();
-        input["scenarios"]["udp_burst"]["enabled"] = false.into();
+        let scenarios = input["scenarios"].as_table_mut().expect("scenario table");
+
+        for (name, spec) in scenarios {
+            spec["enabled"] = (name == active).into();
+        }
+
         let mut config: Config = input.try_into().expect("valid echo config");
         config.machines.upstream = None;
 
         let plans = config.plans().expect("valid two-machine plan");
         assert_eq!(plans.len(), 84);
         assert_eq!(plans[0].services.len(), 1);
-        let is_streaming = active == "tcp_streaming";
+
         assert_eq!(plans[0].driver.params["streaming_echo"], is_streaming);
     }
 
@@ -785,10 +787,29 @@ mod tests {
 
     #[test]
     fn scenarios_share_machines() {
-        let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
+        let mut input: toml::Table = toml::from_str(EXAMPLE).expect("valid example config");
+        let scenarios = input["scenarios"].as_table_mut().expect("scenario table");
+
+        for (_, spec) in scenarios {
+            spec["enabled"] = true.into();
+        }
+
+        let config: Config = input.try_into().expect("valid mixed config");
         let plans = config.plans().expect("valid suite");
+
+        let runtime_count = plans
+            .iter()
+            .take_while(|plan| plan.feature.is_none())
+            .count();
+
+        let features = &plans[runtime_count..];
         let one_way_udp = 3 * 4 * 3 * 5 * 7;
-        assert_eq!(plans.len(), 588 + one_way_udp);
+        let send_zc = 4 * 5 * 2;
+        let multishot_and_buffers = 4 * 4 * 3 * 2;
+
+        assert_eq!(runtime_count, 588 + one_way_udp);
+        assert_eq!(features.len(), send_zc + multishot_and_buffers);
+        assert!(features.iter().all(|plan| plan.feature.is_some()));
         let echo = &plans[0];
 
         let proxies = plans.iter().filter(|plan| plan.profile.is_some());
