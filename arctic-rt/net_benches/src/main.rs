@@ -211,16 +211,27 @@ fn main() -> Result<()> {
         let workload = match (plan.idle_ms, plan.feature) {
             (Some(ms), _) => format!("idle for {ms} ms"),
             (_, Some(mode)) => format!("{} {} B", mode.name(), plan.payload_bytes),
+            _ if scenario.udp_flow().is_some() => format!("UDP {} B", plan.payload_bytes),
             _ => format!("{:?} {} B", plan.profile, plan.payload_bytes),
         };
 
+        let level = if scenario.udp_flow().is_some() {
+            let rate = match plan.rate_pps {
+                0 => "unlimited".to_owned(),
+                pps => format!("{pps} pps"),
+            };
+
+            format!("streams={} rate={rate}", plan.concurrency)
+        } else {
+            format!("concurrency={}", plan.concurrency)
+        };
+
         eprintln!(
-            "{}/{} round {}/{repetitions} {:?} {workload} concurrency={} -> {}",
+            "{}/{} round {}/{repetitions} {:?} {workload} {level} -> {}",
             step + 1,
             order.len(),
             round + 1,
             plan.runtime,
-            plan.concurrency,
             path.display()
         );
 
@@ -233,7 +244,7 @@ fn main() -> Result<()> {
             "repetitions": repetitions,
             "warmup_ms": config.warmup_ms(),
             "execution_order": step + 1,
-            "run": scenario.settings(plan.concurrency)?,
+            "run": scenario.settings(plan)?,
             "concurrency": plan.concurrency,
             "run_number": plan.run + 1,
             "runtime": plan.runtime,

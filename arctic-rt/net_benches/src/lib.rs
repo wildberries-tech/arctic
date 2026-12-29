@@ -194,6 +194,8 @@ impl Burst {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct UdpFlow {
+    pub streams: usize,
+    pub rate_pps: usize,
     #[serde(default)]
     pub warmup_ms: u64,
     pub local: SocketAddr,
@@ -204,6 +206,44 @@ pub struct UdpFlow {
     pub is_sender: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burst: Option<Burst>,
+}
+
+impl UdpFlow {
+    pub fn validate(self) -> Result<()> {
+        anyhow::ensure!(
+            (1..=1024).contains(&self.streams),
+            "streams must be 1..=1024"
+        );
+
+        anyhow::ensure!(
+            self.rate_pps <= 1_000_000_000,
+            "UDP rate exceeds 1 billion packets/s"
+        );
+
+        anyhow::ensure!(
+            (8..=65507).contains(&self.payload_bytes),
+            "invalid UDP payload size"
+        );
+
+        anyhow::ensure!(
+            (1..=100_000_000).contains(&self.datagrams),
+            "invalid UDP datagram count"
+        );
+
+        let batches = match self.burst {
+            Some(burst) => burst.count(self.datagrams)?,
+            None => self.datagrams,
+        };
+
+        anyhow::ensure!(
+            batches as usize >= self.streams,
+            "need at least one datagram or complete burst per stream"
+        );
+
+        client_address(self.local, self.streams - 1)?;
+        client_address(self.peer, self.streams - 1)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

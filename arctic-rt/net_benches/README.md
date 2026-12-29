@@ -156,7 +156,9 @@ only when the proxy scenario is enabled. The section name assigns the role.
   A section is enabled by default. Set `enabled = false` or omit it to skip that scenario.
   At least one scenario must be enabled. The example runs echo, streaming, proxy, connection
   churn, half-close, idle, abrupt connections, UDP echo, UDP send, UDP receive and UDP burst in
-  that order, producing 651 variants and 3,255 measurements with five repetitions. The runner validates the configuration before building.
+  that order, producing 1,848 variants and 9,240 measurements with five repetitions.
+    Warm-up alone takes about 7 hours 42 minutes. Start with fewer levels or disable unrelated
+    sections for a short run. The runner validates the configuration before building.
 - Remote hosts need `sh` on `PATH`, standard Linux utilities (`mktemp`, `head`, `wc`, `chmod`, `rm`)
   and executable `/tmp`. SSH invokes `sh` explicitly, so the login shell can be Fish.
   Enable `io_uring` on the server for Arctic, Tokio Uring, Monoio, Glommio and Compio.
@@ -168,17 +170,17 @@ Use a single integer or an ordered list of distinct positive integers in each sc
 The example uses `connections = [1, 8, 32, 128]` for TCP echo and
 `clients = [1, 8, 32, 128]` for UDP echo and UDP multishot. For a shorter run, replace a list
 with a single integer such as `connections = 8`. All TCP scenarios, including Arctic feature comparisons, support
-`connections` lists. One-way UDP send, receive and burst still use one socket pair.
+`connections` lists. One-way UDP send, receive and burst use `streams` and `rates_pps`.
 
 Each level runs every configured payload or profile. Runtime rotation, warm-up, repetitions,
 statistics and scores are independent for each combination. Three levels × three payloads ×
 seven runtimes × five repetitions give 315 measurements for TCP echo alone. The work **per
-client** stays constant, so higher concurrency also increases total work. For idle tests the
+client** stays constant except in one-way UDP, where the total datagram count stays constant. For idle tests the
 level is the number of open sockets, not the number of load generator threads.
 
 Both HTML reports separate levels. Attempt and aggregate JSON include `concurrency` and the
-selected scalar `connections` or `clients` in the scenario settings. Check thread and file
-limits for the largest level and reserve enough consecutive ports for UDP multishot.
+selected scalar `connections`, `clients` or `streams` in the scenario settings. Check thread and file
+limits for the largest level and reserve enough consecutive ports for UDP multishot and one-way UDP.
 
 ## Arctic io_uring features · send vs send_zc
 
@@ -435,14 +437,31 @@ stale counts, and the server's completed echo count.
 
 The direction is relative to the runtime under test on `server`. In `[scenarios.udp_send]` the
 server sends and the load generator receives. In `[scenarios.udp_receive]` the load generator sends
-and the server receives. Both machines need distinct `ip` addresses of the same family. Each binds
-the configured UDP `port` on its own address and connects to the other endpoint. Allow traffic in
-the selected direction. The load generator always uses a single blocking socket. The server uses
-one asynchronous socket with the same matched profile as UDP echo.
+and the server receives. Both machines need distinct `ip` addresses of the same family.
+The following settings apply independently in `udp_send`, `udp_receive` and `udp_burst`.
 
-The orchestrator starts the receiver first. The sender submits `datagrams` consecutive packets
-without pacing, acknowledgements or retries. Each packet includes a four-byte run tag and a
-four-byte sequence number. The receiver counts each sequence number once, even out of order.
+```toml
+streams = [1, 4, 16, 64]
+rates_pps = [10000, 100000, 500000, 1000000, 0]
+```
+
+- `streams` selects 1–1024 independent connected socket pairs (default 1). Open consecutive
+  UDP ports on both hosts starting at `port`. For example, 64 streams starting at 9005 use
+  9005–9068 inclusive. Scenarios run sequentially and may reuse port ranges. The server runs
+  one task per socket on the same single-threaded executor. The load generator uses one blocking
+  thread per socket. All sockets are bound before the sender starts warming up.
+- `rates_pps` sets the **aggregate** target in packets/s, not a rate per stream. Zero (default)
+  means unlimited. Both settings accept a scalar or a list with no duplicates. The maximum
+  target is 1,000,000,000 packets/s. Each stream takes alternating slots on the same monotonic
+  schedule after warm-up. A late sender may catch up. This is not a guarantee of wire speed
+  or uniform packet spacing. Warm-up traffic is paced separately and excluded.
+- `datagrams` is shared across streams. The first streams take any remainder. Each stream needs
+  at least one datagram, or one whole burst in `udp_burst`. JSON records `sent_per_stream` and
+  `received_per_stream` in port order, plus `streams` and the selected `rate_pps` in run settings.
+
+The receiver is ready before the sender starts. There are no acknowledgements or retries.
+Each packet includes a four-byte run tag and a four-byte stream-local sequence number.
+The receiver counts each sequence number once per socket, even out of order.
 After the sender finishes, the orchestrator waits `drain_ms` before stopping the receiver over
 SSH. No end marker needs to survive UDP loss. The example uses 100,000 datagrams and 100 ms
 per drain. `datagrams` accepts 1 to 100,000,000 and `drain_ms` accepts 1 to 60,000. Payload sizes
@@ -454,21 +473,27 @@ part of the drain does not affect rates. The clocks need not be synchronized. Lo
 of sent packets not delivered by shutdown. A run with no deliveries fails. JSON includes both local
 durations, counts, duplicates and a combined summary. Both hosts and the network can limit delivery.
 
+The UDP scaling charts compare median Sent/s, Delivered/s and packet loss across stream counts
+at a fixed target, and across positive targets at a fixed stream count. Each line is a runtime.
+Unlimited runs have no numeric target and appear only on the stream axis. Incomplete series
+leave gaps. Compare actual Sent/s with the target before interpreting a plateau in Delivered/s.
+If the sender cannot generate the requested rate, the run does not establish receiver capacity.
+
 ## UDP burst
 
 `[scenarios.udp_burst]` uses the same endpoints and socket setup as UDP receive. The load generator
-sends `burst_size` datagrams back to back, waits `gap_us` microseconds after the last send in the
-burst, then starts the next burst. The OS may extend the pause. There is no initial or final pause,
-no acknowledgement and no retry. `drain_ms` still applies after the last burst.
+assigns whole bursts round-robin to streams. Each stream sends `burst_size` datagrams back to
+back, then waits at least `gap_us` microseconds before its next burst. A rate target schedules
+burst starts, never individual packets within a burst. The minimum gap, send time and OS scheduling
+can all limit the actual rate. There is no final pause. `drain_ms` still applies after the last burst.
 
 `datagrams` is the total per measurement. It must be an exact multiple of `burst_size` with at least
 two packets per burst, 2 to 1,000,000 bursts and a gap from 1 µs to 60 seconds. The example sends 200 bursts of
 512 datagrams with a 1 ms gap for each payload size and runtime.
 
-The first chart shows the percentage of bursts delivered in full. Sequence numbers define burst
-membership, not arrival times. Reordered packets count and duplicates cannot fill a gap. The other
-charts show delivered datagrams/s, delivered MiB/s and packet loss. Rates include the pauses
-between bursts. JSON also includes the send rate and the number of complete bursts.
+The additional chart shows the percentage of bursts delivered in full. Sequence numbers define
+burst membership, not arrival times. Reordered packets count and duplicates cannot fill a gap.
+Rates include the pauses between bursts. JSON also includes the number of complete bursts.
 
 ## Local checks
 

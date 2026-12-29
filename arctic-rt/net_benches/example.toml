@@ -129,7 +129,11 @@ runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "sm
 
 [scenarios.udp_send]
 enabled = true
+# Streams use consecutive ports. Datagrams and rates are totals across streams.
+# A rate of zero means unlimited.
 port = 9005
+streams = [1, 4, 16, 64]
+rates_pps = [10000, 100000, 500000, 1000000, 0]
 datagrams = 100000
 drain_ms = 100
 payload_bytes = [64, 512, 1200]
@@ -138,6 +142,8 @@ runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "sm
 [scenarios.udp_receive]
 enabled = true
 port = 9006
+streams = [1, 4, 16, 64]
+rates_pps = [10000, 100000, 500000, 1000000, 0]
 datagrams = 100000
 drain_ms = 100
 payload_bytes = [64, 512, 1200]
@@ -146,6 +152,8 @@ runtimes = ["arctic", "tokio", "tokio-uring", "monoio", "glommio", "compio", "sm
 [scenarios.udp_burst]
 enabled = true
 port = 9007
+streams = [1, 4, 16, 64]
+rates_pps = [10000, 100000, 500000, 1000000, 0]
 datagrams = 102400
 burst_size = 512
 gap_us = 1000

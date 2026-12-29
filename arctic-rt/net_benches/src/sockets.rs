@@ -72,8 +72,8 @@ pub fn client(socket: &impl AsRawFd, protocol: i32) -> Value {
 }
 
 pub fn bound(protocol: i32) -> Value {
-    // Runtime wrappers do not all expose their listener fd. Before READY there is one
-    // benchmark socket and no client connections. Ignore unrelated executor descriptors.
+    // Runtime wrappers do not all expose their listener fd. Before READY there is at least one
+    // benchmark socket. Sample one representative descriptor. Ignore unrelated executor descriptors.
     let Ok(entries) = fs::read_dir("/proc/self/fd") else {
         return Value::Null;
     };

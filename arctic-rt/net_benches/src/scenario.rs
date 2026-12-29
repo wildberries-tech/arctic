@@ -162,22 +162,25 @@ impl Scenario {
             Self::ProvidedBuffers(s) | Self::FixedBuffers(s) => &s.connections,
             Self::UdpEcho(s) => &s.clients,
             Self::UdpMulti(s) => &s.clients,
-            Self::UdpSend(_) | Self::UdpReceive(_) | Self::UdpBurst(_) => &[1],
+            Self::UdpSend(s) | Self::UdpReceive(s) | Self::UdpBurst(s) => &s.streams,
         }
     }
 
-    pub fn settings(&self, concurrency: usize) -> Result<Value> {
+    pub fn settings(&self, plan: &Plan<'_>) -> Result<Value> {
         let mut settings = serde_json::to_value(self)?;
 
         // Reports describe the selected level and keep the original scalar JSON fields.
-        if self.udp_flow().is_none() {
+        if self.udp_flow().is_some() {
+            settings["streams"] = plan.concurrency.into();
+            settings["rate_pps"] = plan.rate_pps.into();
+        } else {
             let key = if self.is_udp() {
                 "clients"
             } else {
                 "connections"
             };
 
-            settings[key] = concurrency.into();
+            settings[key] = plan.concurrency.into();
         }
 
         Ok(settings)
@@ -318,6 +321,7 @@ impl Feature {
 pub struct Plan<'a> {
     pub run: usize,
     pub concurrency: usize,
+    pub rate_pps: usize,
     pub runtime: Runtime,
     pub feature: Option<Feature>,
     pub payload_bytes: usize,
@@ -332,6 +336,7 @@ impl<'a> Plan<'a> {
     pub fn same_group(&self, other: &Self) -> bool {
         self.run == other.run
             && self.concurrency == other.concurrency
+            && self.rate_pps == other.rate_pps
             && self.profile == other.profile
             && self.payload_bytes == other.payload_bytes
             && self.half_close == other.half_close
@@ -419,7 +424,7 @@ impl Config {
     ) -> Result<()> {
         match scenario {
             Scenario::UdpSend(spec) | Scenario::UdpReceive(spec) | Scenario::UdpBurst(spec) => {
-                self.expand_flow(run, spec, scenario, plans)
+                self.expand_flow(run, spec, scenario, level, plans)
             }
             Scenario::TcpMulti(_) | Scenario::UdpMulti(_) => {
                 self.expand_multi(run, scenario, level, plans)
@@ -449,9 +454,10 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use net_benches::Runtime;
     use test_case::test_case;
 
-    use super::{Config, Role, schedule};
+    use super::{Config, Plan, Role, schedule};
 
     const EXAMPLE: &str = include_str!("../example.toml");
 
@@ -516,6 +522,10 @@ mod tests {
         for (plan, level) in plans.iter().zip([8, 8, 1, 1]) {
             assert_eq!(plan.concurrency, level);
             assert_eq!(plan.driver.params[key], level);
+            assert_eq!(plan.rate_pps, 0);
+            let settings = config.runs[plan.run].settings(plan).expect("run settings");
+            assert_eq!(settings[key], level);
+            assert!(settings.get("rate_pps").is_none());
         }
 
         let order = schedule(&plans, 2);
@@ -532,6 +542,100 @@ mod tests {
         ];
 
         assert_eq!(order, expected);
+    }
+
+    fn flow_config(section: &str, levels: &str) -> Config {
+        let input = format!(
+            r#"
+            [machines.loadgen]
+            ssh = "client"
+            ip = "10.0.0.1"
+            [machines.server]
+            ssh = "server"
+            ip = "10.0.0.2"
+            [scenarios.{section}]
+            drain_ms = 100
+            runtimes = ["tokio", "arctic"]
+            payload_bytes = [512, 64]
+            {levels}
+            "#
+        );
+
+        toml::from_str(&input).expect("valid flow syntax")
+    }
+
+    #[test_case("udp_send", "")]
+    #[test_case("udp_receive", "")]
+    #[test_case("udp_burst", "burst_size = 4\ngap_us = 100")]
+    fn udp_levels_select_worker_and_report_settings(section: &str, burst: &str) {
+        let levels = format!(
+            "port = 65533\ndatagrams = 16\nstreams = [3, 1]\nrates_pps = [10000, 0]\n{burst}"
+        );
+
+        let config = flow_config(section, &levels);
+        let plans = config.plans().expect("valid UDP levels");
+        let groups: Vec<_> = plans.chunk_by(Plan::same_group).collect();
+        assert_eq!(groups.len(), 8);
+
+        for (i, group) in groups.iter().enumerate() {
+            let streams = [3, 1][i / 4];
+            let payload = [512, 64][i / 2 % 2];
+            let rate = [10000, 0][i % 2];
+            assert_eq!(group.len(), 2);
+            assert_eq!(group[0].runtime, Runtime::Tokio);
+            assert_eq!(group[1].runtime, Runtime::Arctic);
+
+            for plan in *group {
+                assert_eq!(plan.concurrency, streams);
+                assert_eq!(plan.payload_bytes, payload);
+                assert_eq!(plan.rate_pps, rate);
+                let settings = config.runs[plan.run].settings(plan).expect("flow settings");
+                assert_eq!(settings["streams"], streams);
+                assert_eq!(settings["rate_pps"], rate);
+                assert!(settings.get("rates_pps").is_none());
+
+                for worker in plan.workers() {
+                    assert_eq!(worker.params["streams"], streams);
+                    assert_eq!(worker.params["rate_pps"], rate);
+                    assert_eq!(worker.params["datagrams"], 16);
+                }
+            }
+        }
+    }
+
+    #[test_case("", 1, 0; "defaults")]
+    #[test_case("streams = 1024\nrates_pps = 1000000000", 1024, 1_000_000_000; "scalar maxima")]
+    fn udp_scalar_levels(levels: &str, streams: usize, rate: usize) {
+        let levels = format!("port = 64512\ndatagrams = 1024\n{levels}");
+        let config = flow_config("udp_receive", &levels);
+        let plans = config.plans().expect("valid scalar levels");
+        assert_eq!(plans.len(), 4);
+
+        for plan in plans {
+            assert_eq!(plan.concurrency, streams);
+            assert_eq!(plan.rate_pps, rate);
+        }
+    }
+
+    #[test_case("streams = []"; "empty streams")]
+    #[test_case("streams = [1, 2, 1]"; "duplicate streams")]
+    #[test_case("streams = [1, 0]"; "zero streams")]
+    #[test_case("streams = 1025"; "too many streams")]
+    #[test_case("rates_pps = []"; "empty rates")]
+    #[test_case("rates_pps = [0, 1, 0]"; "duplicate unlimited")]
+    #[test_case("rates_pps = [0, 1000000001]"; "excessive rate")]
+    fn invalid_udp_levels(levels: &str) {
+        let levels = format!("port = 9005\ndatagrams = 2048\n{levels}");
+        let config = flow_config("udp_send", &levels);
+        assert!(config.plans().is_err());
+    }
+
+    #[test_case("udp_send", "port = 65535\ndatagrams = 2"; "port overflow")]
+    #[test_case("udp_receive", "port = 9006\ndatagrams = 1"; "missing datagram")]
+    #[test_case("udp_burst", "port = 9007\ndatagrams = 4\nburst_size = 4\ngap_us = 100"; "missing burst")]
+    fn insufficient_udp_resources(section: &str, params: &str) {
+        let config = flow_config(section, &format!("streams = 2\n{params}"));
+        assert!(config.plans().is_err());
     }
 
     #[test]
@@ -636,7 +740,8 @@ mod tests {
     fn scenarios_share_machines() {
         let config: Config = toml::from_str(EXAMPLE).expect("valid example config");
         let plans = config.plans().expect("valid suite");
-        assert_eq!(plans.len(), 651);
+        let one_way_udp = 3 * 4 * 3 * 5 * 7;
+        assert_eq!(plans.len(), 588 + one_way_udp);
         let echo = &plans[0];
 
         let proxies = plans.iter().filter(|plan| plan.profile.is_some());

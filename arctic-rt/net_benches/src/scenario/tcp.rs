@@ -240,6 +240,7 @@ impl Config {
 
                     plans.push(Plan {
                         concurrency: connections,
+                        rate_pps: 0,
                         feature: None,
                         run,
                         runtime,

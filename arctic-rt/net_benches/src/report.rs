@@ -1,3 +1,4 @@
+mod scaling;
 mod stats;
 #[path = "../../benches/support/bench_report/summary.rs"]
 mod summary;
@@ -372,6 +373,14 @@ impl Metrics {
     fn observations(&self) -> Vec<f64> {
         let mut values = self.values().to_vec();
 
+        if let Self::UdpFlow {
+            complete_bursts_percent,
+            ..
+        } = self
+        {
+            values.extend(complete_bursts_percent);
+        }
+
         if let Self::Exchange {
             p50_rtt_us,
             p95_rtt_us,
@@ -406,9 +415,9 @@ impl Metrics {
                 delivered_per_s,
                 delivered_bytes_per_s,
                 loss_percent,
-                complete_bursts_percent,
+                ..
             } => [
-                complete_bursts_percent.unwrap_or(sent_per_s),
+                sent_per_s,
                 delivered_per_s,
                 delivered_bytes_per_s / MIB,
                 loss_percent,
@@ -689,7 +698,7 @@ fn render(
     for group in groups {
         let (plan, _) = group[0];
         let scenario = &config.runs[plan.run];
-        let settings = scenario.settings(plan.concurrency)?;
+        let settings = scenario.settings(plan)?;
 
         let name = match scenario {
             Scenario::SendZc(_) => "TCP send vs send_zc",
@@ -743,13 +752,7 @@ fn render(
                 "Send operations",
             ]
         } else if flow.is_some() {
-            let first = if bursts.is_some() {
-                "Complete bursts (%) ↑"
-            } else {
-                "Sent/s ↑"
-            };
-
-            [first, "Delivered/s ↑", "Delivered MiB/s ↑", "Loss (%) ↓"]
+            ["Sent/s", "Delivered/s ↑", "Delivered MiB/s ↑", "Loss (%) ↓"]
         } else if is_udp {
             [
                 "Replies/s ↑",
@@ -803,6 +806,10 @@ fn render(
                 "P99 RTT (µs) ↓",
                 "P99.9 RTT (µs) ↓",
             ]);
+        }
+
+        if bursts.is_some() {
+            titles.push("Complete bursts (%) ↑");
         }
 
         let mut plots = Vec::new();
@@ -869,7 +876,14 @@ fn render(
             None => size_label(bytes),
         };
 
-        if plan.idle_ms.is_none() && scenario.udp_flow().is_none() {
+        if flow.is_some() {
+            let rate = match plan.rate_pps {
+                0 => "unlimited".to_owned(),
+                rate => format!("target {rate} packets/s"),
+            };
+
+            size = format!("{size} · streams: {} · {rate}", plan.concurrency);
+        } else if plan.idle_ms.is_none() {
             size = format!("{size} · concurrency {}", plan.concurrency);
         }
 
@@ -934,7 +948,10 @@ fn render(
     let has_udp = plans.iter().any(|p| config.runs[p.run].is_udp());
     let has_tcp = plans.iter().any(|p| !config.runs[p.run].is_udp());
 
+    let scaling = scaling::charts(config, plans, &series_data)?;
+
     let context = json!({
+        "scaling": scaling,
         "warmup_ms": config.warmup_ms(),
         "feature": is_feature, "repetitions": config.repetitions(), "repeated": config.repetitions() > 1,
         "environment": environment.html(is_feature, has_tcp, has_udp), "sections": sections, "css": include_str!("style.css"),
@@ -978,6 +995,57 @@ mod tests {
         assert_eq!(metrics.score_inputs(), [40., 80.]);
         let rates = metrics.values();
         assert_eq!(rates, [100., 40., 40. / 1024., 20.]);
+        Ok(())
+    }
+
+    #[test]
+    fn udp_scaling_separates_target_rate_and_stream_count() -> Result<()> {
+        let config: Config = toml::from_str(
+            r#"
+            [machines.loadgen]
+            ssh = "client"
+            ip = "127.0.0.1"
+            [machines.server]
+            ssh = "server"
+            ip = "127.0.0.2"
+            [scenarios.udp_receive]
+            port = 9000
+            datagrams = 1000
+            drain_ms = 10
+            streams = [4, 1]
+            rates_pps = [10000, 1000, 0]
+            payload_bytes = 512
+            runtimes = ["arctic"]
+        "#,
+        )?;
+
+        let plans = config.plans()?;
+
+        let results: Vec<_> = plans
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                vec![Measurement {
+                    file: format!("{i}.json"),
+                    counters: None,
+                    samples: Vec::new(),
+                    result: Ok(Metrics::UdpFlow {
+                        sent_per_s: 1000.,
+                        delivered_per_s: 990.,
+                        delivered_bytes_per_s: 990. * 512.,
+                        loss_percent: 1.,
+                        complete_bursts_percent: None,
+                    }),
+                }]
+            })
+            .collect();
+
+        let (page, stats) = render(&config, &plans, &results, &Environment::default())?;
+        assert_eq!(stats.len(), 6);
+        assert_eq!(page.matches("median Delivered/s vs Streams").count(), 3);
+        assert_eq!(page.matches("median Sent/s vs Target rate").count(), 2);
+        assert_eq!(page.matches("median Loss (%) vs Target rate").count(), 2);
+        assert_eq!(page.matches("unlimited · median").count(), 3);
         Ok(())
     }
 

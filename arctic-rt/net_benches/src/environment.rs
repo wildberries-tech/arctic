@@ -262,7 +262,7 @@ pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
         } else if is_echo {
             "unconnected, one receive/send loop"
         } else {
-            "connected, single flow"
+            "connected socket per stream, consecutive ports"
         };
 
         settings.insert(
@@ -276,7 +276,7 @@ pub fn socket_settings(plan: &Plan<'_>, scenario: &Scenario) -> Fields {
                 plan.driver.params["timeout_ms"]
             )
         } else {
-            "no receive timeout, orchestrator-controlled drain".into()
+            "one thread per stream, consecutive ports, orchestrator-controlled drain".into()
         };
 
         settings.insert(

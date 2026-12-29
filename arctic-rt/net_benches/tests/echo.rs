@@ -131,6 +131,8 @@ esac
         let flow = &mut config["scenarios"][name];
         flow["port"] = i64::from(udp_port).into();
         flow["datagrams"] = 32.into();
+        flow["streams"] = 3.into();
+        flow["rates_pps"] = 1000.into();
         flow["drain_ms"] = 25.into();
     }
 
@@ -251,7 +253,7 @@ esac
     }
 
     assert!(!html.contains("bench@"));
-    assert_eq!(html.matches("<svg").count(), 140);
+    assert_eq!(html.matches("<svg").count(), 143);
     assert!(html.contains("P99.9 RTT"));
     assert!(html.contains("001-r02.json"));
     assert!(html.contains("2/2 successful"));
@@ -555,9 +557,17 @@ esac
             assert!(roles[1]["metrics"]["socket"]["SO_RCVBUF"].is_number());
             assert_eq!(roles[1]["role"], destination);
             assert_eq!(roles[0]["metrics"]["sent"], 32);
+            assert_eq!(report["run"]["streams"], 3);
+            assert_eq!(report["run"]["rate_pps"], 1000);
+            let duration = roles[0]["metrics"]["send_s"]
+                .as_f64()
+                .context("missing UDP duration")?;
+            assert!(duration >= 0.032);
             let warmup = roles[0]["metrics"]["warmup_sent"].as_u64();
             assert!(warmup.is_some_and(|n| n > 0));
             assert_eq!(roles[1]["metrics"]["received"], 32);
+            let allocation = &roles[0]["metrics"]["sent_per_stream"];
+            assert_eq!(roles[1]["metrics"]["received_per_stream"], *allocation);
             assert_eq!(roles[1]["metrics"]["duplicates"], 0);
             assert_eq!(report["summary"]["loss_percent"], 0.);
             assert!(html.contains(&file));
