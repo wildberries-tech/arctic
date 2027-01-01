@@ -1,0 +1,19 @@
+[package]
+name = "common"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+libc = { workspace = true }
+nix = { workspace = true, features = ["feature", "net", "signal"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = { version = "0.6.7", features = ["all"] }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+test-case = { workspace = true }
+
+[features]
+tokio = ["dep:tokio"]

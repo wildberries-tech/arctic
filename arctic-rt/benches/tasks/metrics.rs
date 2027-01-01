@@ -1,9 +1,6 @@
-#[path = "../support/metrics.rs"]
-mod shared;
-
 use std::time::Duration;
 
-pub use shared::{Measurement, Sample, header, save};
+pub use arctic_rt_bench_support::metrics::{Measurement, Sample, header, print, save};
 
 pub async fn report<F: Future<Output = Sample>>(
     name: &str,
@@ -23,7 +20,7 @@ pub async fn report<F: Future<Output = Sample>>(
 
     times.sort_unstable();
 
-    shared::print(
+    print(
         name,
         scenario,
         ops,

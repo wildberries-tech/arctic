@@ -25,11 +25,6 @@
 //! on the executor thread. This includes the array for creation but excludes kernel memory,
 //! other threads and previously allocated storage.
 
-#[path = "support/metrics.rs"]
-mod metrics;
-#[path = "support/profile.rs"]
-mod profile;
-
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::process::Command;
@@ -37,6 +32,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use arctic_rt::time::{TimeoutBackendConfig, Timer};
+use arctic_rt_bench_support::runtimes::{compio, glommio, monoio, smol, tokio};
+use arctic_rt_bench_support::{metrics, profile};
 use metrics::{Measurement, Sample};
 use profile::Profile;
 
@@ -110,16 +107,20 @@ fn dispatch(name: &str) {
                 }))
                 .expect("run arctic");
         }
+
         "tokio" => profile
             .tokio()
             .enable_time()
             .build()
             .expect("build tokio")
             .block_on(run(name, tokio_timer)),
+
         "tokio-uring" => profile.tokio_uring().start(run(name, tokio_timer)),
+
         "compio" => profile
             .compio()
             .block_on(run(name, compio::time::sleep_until)),
+
         "glommio" => profile
             .glommio()
             .make()
@@ -127,13 +128,16 @@ fn dispatch(name: &str) {
             .run(run(name, |at| {
                 glommio::timer::Timer::new(at.saturating_duration_since(Instant::now()))
             })),
+
         "monoio" => profile
             .monoio()
             .enable_timer()
             .build()
             .expect("build monoio")
             .block_on(run(name, |at| monoio::time::sleep_until(at.into()))),
+
         "smol" => smol::block_on(run(name, smol::Timer::at)),
+
         _ => panic!("unknown runtime {name:?}; expected {RUNTIMES} or {ARCTIC:?}"),
     }
 }

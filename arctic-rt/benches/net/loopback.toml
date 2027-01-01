@@ -1,0 +1,58 @@
+# Smoke test only. All roles share one Linux host. Do not use these numbers
+# to estimate performance over a physical network.
+# Requires io_uring and permission to register two 4 KiB buffers. Reserve ports 39180 through 39184.
+# Run ./tests/loopback.sh to verify the reports with a temporary sshd on port 39467.
+# The commands below use existing key-based SSH to 127.0.0.1 with a trusted host key.
+# Run with cargo run -- loopback.toml -o target/loopback > loopback.jsonl
+# Or run cargo test --test loopback -- --ignored to verify the reports.
+# Set BENCH_SSH_CONFIG for the test to use a separate SSH configuration file.
+ssh_config = true
+attempt_timeout_ms = 15000
+
+[machines.server]
+ssh = "127.0.0.1"
+ip = "127.0.0.1"
+
+[machines.loadgen]
+ssh = "127.0.0.1"
+ip = "127.0.0.2"
+
+[machines.upstream]
+ssh = "127.0.0.1"
+ip = "127.0.0.3"
+
+[measurement]
+repetitions = 2
+warmup_ms = 50
+loadgen_threads = 2
+
+[scenarios.tcp_echo]
+port = 39180
+connections = 2
+requests_per_connection = 32
+payload_bytes = 4096
+runtimes = ["arctic", "tokio"]
+
+[scenarios.tcp_proxy]
+port = 39181
+upstream_port = 39182
+upstream_threads = 2
+connections = 2
+requests_per_connection = 16
+profiles = ["small_packets"]
+runtimes = ["tokio"]
+
+[scenarios.udp_echo]
+port = 39183
+clients = 2
+requests_per_client = 16
+timeout_ms = 500
+payload_bytes = 64
+runtimes = ["tokio"]
+
+[scenarios.tcp_fixed_buffers]
+port = 39184
+connections = 2
+requests_per_connection = 32
+buffer_bytes = 4096
+payload_bytes = 4096

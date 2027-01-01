@@ -1,0 +1,19 @@
+[package]
+name = "orchestrator"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+object = { version = "0.40", default-features = false, features = ["elf", "read_core", "std", "unaligned"] }
+openssh = { version = "0.11.6", default-features = false, features = ["native-mux"] }
+openssh-sftp-client = { version = "0.15.12", features = ["openssh"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Workspace dependencies
+common = { workspace = true }
+arctic-rt-bench-support = { workspace = true, features = ["tokio"] }
+
+[dev-dependencies]
+test-case = { workspace = true }

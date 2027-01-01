@@ -1,0 +1,53 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+async-channel = { version = "2.5", optional = true }
+futures-channel = { version = "0.3", optional = true }
+futures-lite = { version = "2.6", optional = true }
+libc = { workspace = true, optional = true }
+nix = { workspace = true, features = ["time"], optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Workspace dependencies
+arctic-rt = { path = "../../..", optional = true }
+arctic-rt-bench-support = { workspace = true, optional = true }
+common = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }
+
+[features]
+runtime = ["dep:async-channel", "dep:futures-channel", "dep:futures-lite", "dep:libc", "dep:nix"]
+arctic-rt = ["runtime", "dep:arctic-rt"]
+compio = ["runtime", "arctic-rt-bench-support/compio"]
+glommio = ["runtime", "arctic-rt-bench-support/glommio"]
+monoio = ["runtime", "arctic-rt-bench-support/monoio"]
+smol = ["runtime", "arctic-rt-bench-support/smol"]
+tokio = ["runtime", "arctic-rt-bench-support/tokio"]
+tokio-uring = ["runtime", "arctic-rt-bench-support/tokio-uring"]
+
+[[bin]]
+name = "multishot"
+required-features = ["arctic-rt"]
+
+[[bin]]
+name = "tcp_buffer"
+required-features = ["arctic-rt"]
+
+[[bin]]
+name = "tcp_echo"
+
+[[bin]]
+name = "tcp_send"
+required-features = ["arctic-rt"]
+
+[[bin]]
+name = "udp_echo"
+
+[[bin]]
+name = "udp_flow"
