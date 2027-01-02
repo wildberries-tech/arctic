@@ -1,0 +1,174 @@
+# Run with cargo run -- example.toml [OUTPUT_DIR] or cargo run -- example.toml -o OUTPUT_DIR.
+# Redirect stdout to a .jsonl file to keep only progress and diagnostics in the terminal.
+# Pass --no-progress to disable the terminal progress bar.
+# Use true for ~/.ssh/config, a file path for a custom config, or false to disable it.
+ssh_config = true
+attempt_timeout_ms = 60000
+
+# cross-sysroot generates and caches link inputs for each host's architecture and glibc.
+# Without a version banner it uses glibc 2.28 or the target minimum if higher.
+# Prewarm without SSH using cargo run -- --prepare-sysroot x86_64-unknown-linux-gnu.2.36
+# The cache location can be overridden with CARGO_PORTABLE_CACHE_DIR.
+# Custom paths are relative to this file. Role overrides take priority over triples.
+[sysroots]
+# x86_64-unknown-linux-gnu = "custom/sysroot"
+# server = "target/sysroot/server"
+# loadgen = "target/sysroot/loadgen"
+# upstream = "target/sysroot/upstream"
+
+# Use SSH aliases or user@host. IPs are for benchmark traffic, not SSH.
+[machines.server]
+ssh = "bench-server"
+# ssh_port = 22
+# identity_file = "~/.ssh/bench"
+ip = "10.0.0.2"
+
+[machines.loadgen]
+ssh = "bench-client"
+ip = "10.0.0.1"
+
+# Only tcp_proxy connects to this host.
+[machines.upstream]
+ssh = "bench-upstream"
+ip = "10.0.0.3"
+
+[measurement]
+repetitions = 3
+warmup_ms = 1000
+loadgen_threads = 4
+
+# Only TCP echo is enabled for the initial run. See loopback.toml for a local smoke test.
+# Omit runtimes to compare arctic, tokio, tokio-uring, monoio, glommio, compio and smol.
+# Each combination of sizes, levels and runtimes runs measurement.repetitions times.
+[scenarios.tcp_echo]
+enabled = true
+port = 9000
+connections = [1, 8, 32]
+requests_per_connection = 1000
+payload_bytes = [64, 4096]
+runtimes = ["arctic", "tokio"]
+
+[scenarios.tcp_streaming]
+enabled = false
+port = 9000
+connections = [1, 4, 16, 64]
+requests_per_connection = 4096
+payload_bytes = [4096, 8192, 16384]
+
+[scenarios.tcp_proxy]
+enabled = false
+port = 9000
+upstream_port = 9001
+upstream_threads = 4
+connections = [1, 8, 32]
+requests_per_connection = 1024
+slow_read_us = 1000
+half_close_cycles_per_client = 32
+profiles = ["small_packets", "large_packets", "full_duplex", "slow_client", "slow_upstream", "half_close"]
+
+# Check ephemeral port and file descriptor limits before increasing concurrency.
+[scenarios.tcp_connection_churn]
+enabled = false
+port = 9000
+connections = [1, 8, 32]
+cycles_per_client = 128
+payload_bytes = 64
+
+[scenarios.tcp_half_close]
+enabled = false
+port = 9000
+connections = [1, 8, 32]
+cycles_per_client = 32
+request_bytes = 4096
+response_bytes = [4096, 65536, 1048576]
+
+[scenarios.tcp_idle]
+enabled = false
+port = 9002
+connections = [100, 1000, 10000]
+idle_ms = 5000
+
+[scenarios.tcp_abrupt]
+enabled = false
+port = 9003
+connections = [1, 8, 32]
+cycles_per_client = 128
+payload_bytes = 64
+
+[scenarios.udp_echo]
+enabled = false
+port = 9004
+clients = [1, 8, 32, 128]
+requests_per_client = 1000
+timeout_ms = 100
+payload_bytes = [64, 512, 1200]
+
+# UDP flows use consecutive ports on both hosts. Rates and datagram counts are
+# totals across all streams. Zero means no rate limit.
+[scenarios.udp_send]
+enabled = false
+port = 9100
+streams = [1, 4, 16, 64]
+rates_pps = [10000, 100000, 1000000, 0]
+datagrams = 100000
+drain_ms = 100
+payload_bytes = [64, 512, 1200]
+
+[scenarios.udp_receive]
+enabled = false
+port = 9200
+streams = [1, 4, 16, 64]
+rates_pps = [10000, 100000, 1000000, 0]
+datagrams = 100000
+drain_ms = 100
+payload_bytes = [64, 512, 1200]
+
+[scenarios.udp_burst]
+enabled = false
+port = 9300
+streams = [1, 4, 16, 64]
+rates_pps = [10000, 100000, 1000000, 0]
+datagrams = 102400
+burst_size = 512
+gap_us = 1000
+drain_ms = 100
+payload_bytes = [64, 512, 1200]
+
+# Arctic-only comparisons produce io-uring.html alongside index.html.
+[scenarios.send_zc]
+enabled = false
+port = 9400
+connections = [1, 4, 16]
+bytes_per_connection = 134217728
+payload_bytes = [4096, 16384, 65536, 262144, 1048576]
+
+[scenarios.tcp_recv_multi]
+enabled = false
+port = 9401
+connections = [1, 8, 32]
+requests_per_connection = 4096
+payload_bytes = [4096, 8192, 16384]
+
+[scenarios.udp_recv_multi]
+enabled = false
+port = 9500
+clients = [1, 8, 32, 128]
+requests_per_client = 1000
+timeout_ms = 100
+payload_bytes = [64, 512, 1200]
+
+[scenarios.tcp_provided_buffers]
+enabled = false
+port = 9700
+connections = [1, 8, 32]
+requests_per_connection = 4096
+buffer_bytes = 65536
+payload_bytes = [64, 512, 4096]
+
+[scenarios.tcp_fixed_buffers]
+enabled = false
+port = 9701
+connections = [1, 8, 32]
+requests_per_connection = 4096
+buffer_bytes = 65536
+payload_bytes = [4096, 8192, 16384]

@@ -1,10 +1,11 @@
 mod metrics;
-#[path = "../support/profile.rs"]
-mod profile;
 mod workloads;
 
 use std::future::Future;
 use std::process::Command;
+
+use arctic_rt_bench_support::profile;
+use arctic_rt_bench_support::runtimes::{compio, glommio, monoio, smol, tokio, tokio_uring};
 
 use profile::Profile;
 use workloads::run;
@@ -84,26 +85,33 @@ fn dispatch(name: &str) {
             .expect("arctic runtime")
             .block_on(run(name, &Arctic))
             .expect("run arctic benches"),
+
         "tokio" => {
             let rt = profile.tokio().build().expect("build tokio runtime");
             tokio::task::LocalSet::new().block_on(&rt, run(name, &Tokio));
         }
+
         "tokio-uring" => profile.tokio_uring().start(run(name, &TokioUring)),
+
         "compio" => profile.compio().block_on(run(name, &Compio)),
+
         "glommio" => profile
             .glommio()
             .make()
             .expect("build glommio runtime")
             .run(run(name, &Glommio)),
+
         "monoio" => profile
             .monoio()
             .build()
             .expect("build monoio runtime")
             .block_on(run(name, &Monoio)),
+
         "smol" => {
             let ex = smol::LocalExecutor::new();
             smol::block_on(ex.run(run(name, &ex)));
         }
+
         _ => panic!("unknown runtime {name:?}; expected one of {RUNTIMES}"),
     }
 }

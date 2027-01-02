@@ -1,0 +1,34 @@
+[package]
+name = "loadgen"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+# Workspace dependencies
+common = { workspace = true, features = ["tokio"] }
+
+[[bin]]
+name = "tcp_churn"
+
+[[bin]]
+name = "tcp_echo"
+
+[[bin]]
+name = "tcp_idle"
+
+[[bin]]
+name = "tcp_send"
+
+[[bin]]
+name = "udp_echo"
+
+[[bin]]
+name = "udp_flow"
+
+[dev-dependencies]
+test-case = { workspace = true }
